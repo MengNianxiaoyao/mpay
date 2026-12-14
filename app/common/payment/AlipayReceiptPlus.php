@@ -8,6 +8,7 @@ use app\common\base\BasePayment;
 use app\common\constant\ApiResponseConstant;
 use app\common\interface\PaymentInterface;
 use app\common\sdk\listen\AlipayListenReader;
+use app\common\sdk\listen\ListenContract;
 use app\common\sdk\listen\ListenFingerprint;
 use app\common\sdk\listen\ListenLocator;
 use app\common\util\Clock;
@@ -56,6 +57,7 @@ final class AlipayReceiptPlus extends BasePayment implements PaymentInterface
     {
         parent::init($config);
         $this->inner->init($config);
+        ListenContract::assertSchema($this->inner->getName(), $this->inner->getConfigSchema());
     }
 
     public function pay(array $order): array

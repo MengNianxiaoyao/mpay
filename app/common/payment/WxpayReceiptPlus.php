@@ -7,6 +7,7 @@ namespace app\common\payment;
 use app\common\base\BasePayment;
 use app\common\constant\ApiResponseConstant;
 use app\common\interface\PaymentInterface;
+use app\common\sdk\listen\ListenContract;
 use app\common\sdk\listen\ListenEvidence;
 use app\common\sdk\listen\ListenFingerprint;
 use app\common\sdk\listen\ListenLocator;
@@ -58,6 +59,7 @@ final class WxpayReceiptPlus extends BasePayment implements PaymentInterface
     {
         parent::init($config);
         $this->inner->init($config);
+        ListenContract::assertSchema($this->inner->getName(), $this->inner->getConfigSchema());
     }
 
     public function pay(array $order): array
