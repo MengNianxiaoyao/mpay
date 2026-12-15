@@ -247,13 +247,19 @@ foreach (['wxpay_receipt', 'alipay_receipt'] as $code) {
     $missing = array_diff(ListenContract::REQUIRED_FIELDS, array_keys($fields));
     $check($code . ' 配置字段齐全', $missing === [], implode('、', $missing));
 }
+$wxPlusSchema = $factory->definition('wxpay_receipt_plus')->configSchema;
+$wxInnerSchema = $factory->definition('wxpay_receipt')->configSchema;
 $check(
     '微信增强配置透传',
-    $factory->definition('wxpay_receipt_plus')->configSchema === $factory->definition('wxpay_receipt')->configSchema,
+    array_slice($wxPlusSchema, 0, count($wxInnerSchema)) === $wxInnerSchema &&
+        in_array('remark_amount_fallback', array_column($wxPlusSchema, 'field'), true),
 );
+$aliPlusSchema = $factory->definition('alipay_receipt_plus')->configSchema;
+$aliInnerSchema = $factory->definition('alipay_receipt')->configSchema;
 $check(
     '支付宝增强配置透传',
-    $factory->definition('alipay_receipt_plus')->configSchema === $factory->definition('alipay_receipt')->configSchema,
+    array_slice($aliPlusSchema, 0, count($aliInnerSchema)) === $aliInnerSchema &&
+        in_array('remark_amount_fallback', array_column($aliPlusSchema, 'field'), true),
 );
 try {
     ListenContract::assertSchema('缺失字段的插件', [

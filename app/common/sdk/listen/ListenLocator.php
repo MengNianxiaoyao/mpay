@@ -24,8 +24,13 @@ final class ListenLocator
      * @param array{amount:int,paid_at:?string,trade_no:?string,remark:?string,pay_type:string,event_key:string} $record
      * @throws BusinessException 没有唯一候选时拒绝；消息本身仍需由确认服务完成交易核验
      */
-    public function locate(string $channelId, string $plugin, array $record, string $receivedAt): PayOrder
-    {
+    public function locate(
+        string $channelId,
+        string $plugin,
+        array $record,
+        string $receivedAt,
+        bool $fallback = false,
+    ): PayOrder {
         if ($channelId === '') {
             throw new LogicException('服务未注入通道');
         }
@@ -45,11 +50,15 @@ final class ListenLocator
             as $pay
         ) {
             $meta = $this->meta($pay['ext_json'] ?? []);
-            if (
-                $meta !== null &&
-                $meta['receipt_amount'] === $record['amount'] &&
-                ($meta['match_mode'] === 'amount' || $meta['remark'] === $record['remark'])
-            ) {
+            if ($meta === null || $meta['receipt_amount'] !== $record['amount']) {
+                continue;
+            }
+            $matched =
+                $meta['match_mode'] === 'amount' ||
+                ($record['remark'] !== null && $meta['remark'] === $record['remark']) ||
+                // 无备注金额兜底：仅对备注模式订单、通知未带四位备注时生效；多笔同额仍按候选数拒绝。
+                ($fallback && $record['remark'] === null && $meta['match_mode'] === 'remark');
+            if ($matched) {
                 $candidates[] = $pay;
                 if (count($candidates) > 1) {
                     break;

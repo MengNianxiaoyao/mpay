@@ -31,7 +31,7 @@ final class AlipayReceiptPlus extends BasePayment implements PaymentInterface
     protected array $paymentInfo = [
         'code' => 'alipay_receipt_plus',
         'name' => '支付宝监听增强',
-        'version' => '1.0.3',
+        'version' => '1.1.0',
         'pay_types' => ['alipay'],
         'description' =>
             '基于「支付宝手机收款监听」的识别增强版本：未识别的通知在回调日志中留下模板指纹' .
@@ -48,10 +48,22 @@ final class AlipayReceiptPlus extends BasePayment implements PaymentInterface
         private readonly Clock $clock,
     ) {}
 
-    /** 配置字段沿用原插件定义，两套通道共用同一份识别值规则。 */
+    /** 配置字段沿用原插件定义，并追加仅增强插件使用的无备注金额兜底开关。 */
     public function getConfigSchema(): array
     {
-        return $this->inner->getConfigSchema();
+        $schema = $this->inner->getConfigSchema();
+        $schema[] = [
+            'type' => 'switch',
+            'field' => 'remark_amount_fallback',
+            'title' => '无备注金额兜底',
+            'value' => false,
+            'validate' => ['boolean'],
+            'visible_when' => ['field' => 'receipt_match_mode', 'value' => 'remark'],
+            'help' =>
+                '开启后，付款通知未带四位备注时，若本通道恰好只有一笔待付订单金额相同，按金额确认该订单；' .
+                '多笔同额仍拒绝。会放宽「必须填写备注」的限制，仅建议在付款人常忘记填备注时开启。',
+        ];
+        return $schema;
     }
 
     public function init(array $config): void
@@ -132,7 +144,13 @@ final class AlipayReceiptPlus extends BasePayment implements PaymentInterface
             throw $this->reject($payload, $error);
         }
         $receivedAt = (string) $context['received_at'];
-        $pay = $this->locator->locate($channelId, $this->getCode(), $record, $receivedAt);
+        $pay = $this->locator->locate(
+            $channelId,
+            $this->getCode(),
+            $record,
+            $receivedAt,
+            $this->getConfig('remark_amount_fallback') === true,
+        );
         return [
             $this->locator->result($pay, $record, $payload->post(), $receivedAt),
         ];
