@@ -19,11 +19,9 @@ use RuntimeException;
  */
 final class ListenLocator
 {
-    /** 有到账时间时只看其前后 60 秒：仅覆盖微信与本机时钟偏差，不再把更早的旧单算作歧义。 */
-    private const FALLBACK_SKEW_SECONDS = 60;
-    /** 无到账时间（手机通知）沿用接收时间保护：前 300 秒内仍未成功的同额订单留作歧义。 */
-    private const FALLBACK_LEGACY_BEFORE_SECONDS = 300;
-    /** 通知后 60 秒内新建的同额订单都视为歧义。 */
+    /** 到账前 300 秒内才过期或关闭的同额订单仍算歧义：用户可能迟付旧收款码且未填备注。 */
+    private const FALLBACK_BLOCK_BEFORE_SECONDS = 300;
+    /** 到账后 60 秒内新建的同额订单算歧义（时钟偏差或先付后建）。 */
     private const FALLBACK_BLOCK_AFTER_SECONDS = 60;
     /** 候选订单距到账时间（无到账时间时距接收时间）须超过该秒数，临近到期不兜底。 */
     private const FALLBACK_MIN_REMAINING_SECONDS = 30;
@@ -115,20 +113,20 @@ final class ListenLocator
     }
 
     /**
-     * 无备注金额兜底：保护窗口内同额订单只有一笔、该笔仍是备注模式且到账时仍有充足有效期时才确认。
-     * 有真实到账时间时只卡到账时刻前后 60 秒（时钟偏差），并核对到账时刻剩余有效期；
-     * 无到账时间的手机通知沿用接收时间前 300 秒、后 60 秒的保护窗口。
+     * 无备注金额兜底：保护窗口内同额订单只有一笔、候选本身在到账时处于付款窗口、
+     * 仍是备注模式且到账时剩余有效期充足时才确认。
+     * 窗口为到账时刻前 300 秒（覆盖迟付旧单）到后 60 秒（覆盖时钟偏差与先付后建）；
+     * 无到账时间的手机通知以接收时间为基准。
      *
      * @param array{amount:int,paid_at:?string,trade_no:?string,remark:?string,pay_type:string,event_key:string} $record
      */
     private function fallback(string $channelId, string $plugin, array $record, string $receivedAt): PayOrder
     {
-        $hasPaidAt = ($record['paid_at'] ?? null) !== null;
         $center = new DateTimeImmutable($record['paid_at'] ?? $receivedAt);
-        $before = $hasPaidAt
-            ? self::FALLBACK_SKEW_SECONDS
-            : self::FALLBACK_LEGACY_BEFORE_SECONDS;
-        $from = $center->modify('-' . $before . ' seconds')->format('Y-m-d H:i:s');
+        $centerAt = $center->format('Y-m-d H:i:s');
+        $from = $center
+            ->modify('-' . self::FALLBACK_BLOCK_BEFORE_SECONDS . ' seconds')
+            ->format('Y-m-d H:i:s');
         $until = $center
             ->modify('+' . self::FALLBACK_BLOCK_AFTER_SECONDS . ' seconds')
             ->format('Y-m-d H:i:s');
@@ -150,6 +148,19 @@ final class ListenLocator
             );
         }
         $pay = $rows[0];
+        $requestAt = $pay['request_at'] ?? null;
+        $expireAt = $pay['expire_at'] ?? null;
+        if (
+            !is_string($requestAt) ||
+            !is_string($expireAt) ||
+            $requestAt > $centerAt ||
+            $expireAt <= $centerAt
+        ) {
+            throw new BusinessException(
+                $this->reason($record, $count, '候选订单到账时不在付款窗口'),
+                ApiResponseConstant::CONFLICT,
+            );
+        }
         $meta = $this->meta($pay['ext_json'] ?? []);
         if ($meta === null || $meta['receipt_amount'] !== $record['amount'] || $meta['match_mode'] !== 'remark') {
             throw new BusinessException(
@@ -160,7 +171,7 @@ final class ListenLocator
         $deadline = $center
             ->modify('+' . self::FALLBACK_MIN_REMAINING_SECONDS . ' seconds')
             ->format('Y-m-d H:i:s');
-        if ((string) ($pay['expire_at'] ?? '') <= $deadline) {
+        if ($expireAt <= $deadline) {
             throw new BusinessException(
                 $this->reason($record, $count, '候选订单剩余有效期不足'),
                 ApiResponseConstant::CONFLICT,
