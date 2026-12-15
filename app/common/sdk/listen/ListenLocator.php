@@ -19,8 +19,6 @@ use RuntimeException;
  */
 final class ListenLocator
 {
-    /** 到账前 300 秒内才过期或关闭的同额订单仍算歧义：用户可能迟付旧收款码且未填备注。 */
-    private const FALLBACK_BLOCK_BEFORE_SECONDS = 300;
     /** 到账后 60 秒内新建的同额订单算歧义（时钟偏差或先付后建）。 */
     private const FALLBACK_BLOCK_AFTER_SECONDS = 60;
     /** 候选订单距到账时间（无到账时间时距接收时间）须超过该秒数，临近到期不兜底。 */
@@ -31,6 +29,7 @@ final class ListenLocator
     /**
      * @param array{amount:int,paid_at:?string,trade_no:?string,remark:?string,pay_type:string,event_key:string} $record
      * @param bool $fallback 备注模式且通知未带四位备注时，可在保护窗口内唯一同额时按金额确认
+     * @param int $validSeconds 付款有效期（秒），到账前同额旧单按该时长保护
      * @throws BusinessException 没有唯一候选时拒绝；消息本身仍需由确认服务完成交易核验
      */
     public function locate(
@@ -39,6 +38,7 @@ final class ListenLocator
         array $record,
         string $receivedAt,
         bool $fallback = false,
+        int $validSeconds = 300,
     ): PayOrder {
         if ($channelId === '') {
             throw new LogicException('服务未注入通道');
@@ -82,7 +82,7 @@ final class ListenLocator
             );
         }
         if ($fallback && $record['remark'] === null) {
-            return $this->fallback($channelId, $plugin, $record, $receivedAt);
+            return $this->fallback($channelId, $plugin, $record, $receivedAt, $validSeconds);
         }
         throw new BusinessException(
             $this->reason($record, 0),
@@ -115,17 +115,22 @@ final class ListenLocator
     /**
      * 无备注金额兜底：保护窗口内同额订单只有一笔、候选本身在到账时处于付款窗口、
      * 仍是备注模式且到账时剩余有效期充足时才确认。
-     * 窗口为到账时刻前 300 秒（覆盖迟付旧单）到后 60 秒（覆盖时钟偏差与先付后建）；
-     * 无到账时间的手机通知以接收时间为基准。
+     * 窗口为到账时刻前一个付款有效期（缺省 300 秒，覆盖迟付旧单）到后 60 秒
+     * （覆盖时钟偏差与先付后建）；无到账时间的手机通知以接收时间为基准。
      *
      * @param array{amount:int,paid_at:?string,trade_no:?string,remark:?string,pay_type:string,event_key:string} $record
      */
-    private function fallback(string $channelId, string $plugin, array $record, string $receivedAt): PayOrder
-    {
+    private function fallback(
+        string $channelId,
+        string $plugin,
+        array $record,
+        string $receivedAt,
+        int $validSeconds,
+    ): PayOrder {
         $center = new DateTimeImmutable($record['paid_at'] ?? $receivedAt);
         $centerAt = $center->format('Y-m-d H:i:s');
         $from = $center
-            ->modify('-' . self::FALLBACK_BLOCK_BEFORE_SECONDS . ' seconds')
+            ->modify('-' . max(1, $validSeconds) . ' seconds')
             ->format('Y-m-d H:i:s');
         $until = $center
             ->modify('+' . self::FALLBACK_BLOCK_AFTER_SECONDS . ' seconds')
