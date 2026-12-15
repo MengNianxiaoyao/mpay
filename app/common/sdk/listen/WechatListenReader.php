@@ -28,10 +28,7 @@ final class WechatListenReader
 
     public const PHONE_TITLES = ['微信支付', '微信收款助手', '微信收款商业版'];
 
-    /** 入账账户关键词；同一模板不因是否带「收款店铺」而改变判定。 */
-    private const DESTINATIONS = ['零钱', '经营账户'];
-
-    /** 公众号标题模板；金额写法同时接受 ¥ 前缀与「元」后缀。 */
+    /** 公众号标题模板；金额写法同时接受 ¥ 前缀与「元」后缀，入账账户按模板校验。 */
     private const PC_TEMPLATES = [
         [
             'account' => self::PAY_ACCOUNT,
@@ -47,7 +44,7 @@ final class WechatListenReader
             'title' => '/^个人收款码到账[¥￥]?\s*([0-9]+(?:\.[0-9]{1,2})?)\s*(?:元|)$/u',
             'remark' => '付款方备注',
             'paid_at' => null,
-            'require' => ['field' => '备注', 'words' => ['收款成功'], 'destination' => true],
+            'require' => ['field' => '备注', 'words' => ['收款成功'], 'destinations' => ['零钱']],
         ],
         [
             'account' => self::RECEIPT_ACCOUNT,
@@ -55,7 +52,8 @@ final class WechatListenReader
             'title' => '/^\[店员消息\]收款到账[¥￥]?\s*([0-9]+(?:\.[0-9]{1,2})?)\s*(?:元|)$/u',
             'remark' => '备注',
             'paid_at' => null,
-            'require' => ['field' => '说明', 'words' => ['已存入'], 'destination' => true],
+            // 已确认真实店员消息只入经营账户；入零钱的说明不作为店员到账。
+            'require' => ['field' => '说明', 'words' => ['已存入'], 'destinations' => ['经营账户']],
         ],
         [
             'account' => self::RECEIPT_ACCOUNT,
@@ -63,7 +61,7 @@ final class WechatListenReader
             'title' => '/^微信支付收款[¥￥]?\s*([0-9]+(?:\.[0-9]{1,2})?)\s*(?:元|)$/u',
             'remark' => '付款方备注',
             'paid_at' => null,
-            'require' => ['field' => '备注', 'words' => ['收款成功'], 'destination' => true],
+            'require' => ['field' => '备注', 'words' => ['收款成功'], 'destinations' => ['经营账户']],
         ],
     ];
 
@@ -91,10 +89,13 @@ final class WechatListenReader
                 PREG_OFFSET_CAPTURE,
             )
         ) {
+            if ($this->looksRefund($text)) {
+                throw new ListenIgnored('refund_notice');
+            }
             throw new ReceiptMessageException('unsupported_message');
         }
         if ($this->outgoing($text, $amount[0][0], $amount[0][1])) {
-            throw new ReceiptMessageException('unsupported_message');
+            throw new ListenIgnored('refund_or_outgoing');
         }
         $remark = $this->remark($text);
         $reference = 'SF' .
@@ -146,6 +147,10 @@ final class WechatListenReader
             throw new ReceiptMessageException('invalid_message');
         }
         $fields = $this->fields($xpath, $read);
+        // 店员消息的退款、提现发起/成功通知与收款同源，标题即可判定非收款，静默忽略。
+        if ($this->looksRefund($title)) {
+            throw new ListenIgnored('refund_notice');
+        }
         $template = $this->template($account, $title);
         $this->assertTemplate($template, $fields);
         if (
@@ -238,12 +243,12 @@ final class WechatListenReader
                 throw new ReceiptMessageException('unsupported_message');
             }
         }
-        if ($require['destination'] === true) {
-            foreach (self::DESTINATIONS as $destination) {
-                if (str_contains($value, $destination)) {
-                    return;
-                }
+        foreach ($require['destinations'] ?? [] as $destination) {
+            if (str_contains($value, $destination)) {
+                return;
             }
+        }
+        if (($require['destinations'] ?? []) !== []) {
             throw new ReceiptMessageException('unsupported_message');
         }
     }
@@ -256,7 +261,17 @@ final class WechatListenReader
                 return $template;
             }
         }
+        // 店员消息的退款、提现、转出、支出通知与收款模板同源；已认证但不属于收款，直接忽略。
+        if ($this->looksRefund($title)) {
+            throw new ListenIgnored('refund_notice');
+        }
         throw new ReceiptMessageException('unsupported_message');
+    }
+
+    /** 退款、退回、提现、转出、支出类文案：可确认不是到账收款。 */
+    private function looksRefund(string $text): bool
+    {
+        return preg_match('/(?:退款|退回|退还|提现|转出|支出)/u', $text) === 1;
     }
 
     /**

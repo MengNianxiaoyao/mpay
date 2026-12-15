@@ -39,10 +39,13 @@ final class AlipayListenReader
                 PREG_OFFSET_CAPTURE,
             )
         ) {
+            if ($this->looksRefund($text)) {
+                throw new ListenIgnored('refund_notice');
+            }
             throw new ReceiptMessageException('unsupported_message');
         }
         if ($this->outgoing($text, $amount[0][0], $amount[0][1])) {
-            throw new ReceiptMessageException('unsupported_message');
+            throw new ListenIgnored('refund_or_outgoing');
         }
         $remark = preg_match('/(?:备注|留言|附言|付款备注|收款备注)[:：\s]*([0-9]{4})/u', $text, $code)
             ? $code[1]
@@ -62,6 +65,12 @@ final class AlipayListenReader
             'paid_at' => null,
             'remark' => $remark,
         ];
+    }
+
+    /** 退款、退回、提现、转出、支出类文案：可确认不是到账收款。 */
+    private function looksRefund(string $text): bool
+    {
+        return preg_match('/(?:退款|退回|退还|提现|转出|支出)/u', $text) === 1;
     }
 
     /** 只判断本次金额之前的动作，不因收款后的备注或营销文案出现「退款」而拒绝。 */

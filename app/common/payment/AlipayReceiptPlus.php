@@ -10,6 +10,7 @@ use app\common\interface\PaymentInterface;
 use app\common\sdk\listen\AlipayListenReader;
 use app\common\sdk\listen\ListenContract;
 use app\common\sdk\listen\ListenFingerprint;
+use app\common\sdk\listen\ListenIgnored;
 use app\common\sdk\listen\ListenLocator;
 use app\common\util\Clock;
 use app\common\validation\SmsForwarderValidator;
@@ -30,7 +31,7 @@ final class AlipayReceiptPlus extends BasePayment implements PaymentInterface
     protected array $paymentInfo = [
         'code' => 'alipay_receipt_plus',
         'name' => '支付宝监听增强',
-        'version' => '1.0.0',
+        'version' => '1.0.3',
         'pay_types' => ['alipay'],
         'description' =>
             '基于「支付宝手机收款监听」的识别增强版本：未识别的通知在回调日志中留下模板指纹' .
@@ -124,6 +125,9 @@ final class AlipayReceiptPlus extends BasePayment implements PaymentInterface
             }
             $channelId = (string) $context['channel_id'];
             $record = $this->reader->phone($content, $message['from'], $message['timestamp'], $channelId);
+        } catch (ListenIgnored) {
+            // 已认证的退款、支出类通知：确认收到即可，不定位订单，也不留拒绝指纹。
+            return [];
         } catch (ReceiptMessageException $error) {
             throw $this->reject($payload, $error);
         }

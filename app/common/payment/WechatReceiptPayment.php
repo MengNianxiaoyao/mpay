@@ -701,10 +701,10 @@ final class WechatReceiptPayment extends BasePayment implements PaymentInterface
             $pattern = '/^\[店员消息\]收款到账(\d+(?:\.\d{1,2})?)元$/u';
             $remarkField = '备注';
             $explain = $fields['说明'] ?? '';
-            // 店员消息可能入零钱，也可能入经营账户（经营码店员），两者都算有效到账。
+            // 已确认真实店员消息只入经营账户；入零钱的说明不作为店员到账。
             if (
                 !str_contains($explain, '已存入店长') ||
-                (!str_contains($explain, '零钱') && !str_contains($explain, '经营账户'))
+                !str_contains($explain, '经营账户')
             ) {
                 throw new ReceiptMessageException('unsupported_message');
             }
@@ -715,10 +715,8 @@ final class WechatReceiptPayment extends BasePayment implements PaymentInterface
                 : '/^微信支付收款(\d+(?:\.\d{1,2})?)元(?:$|[（(])/u';
             if (
                 !str_contains($fields['备注'] ?? '', '收款成功') ||
-                !str_contains(
-                    $fields['备注'] ?? '',
-                    $personal || !isset($fields['收款店铺']) ? '零钱' : '经营账户',
-                )
+                // 经营码收款只入经营账户；个人收款码入零钱。
+                !str_contains($fields['备注'] ?? '', $personal ? '零钱' : '经营账户')
             ) {
                 throw new ReceiptMessageException('unsupported_message');
             }
