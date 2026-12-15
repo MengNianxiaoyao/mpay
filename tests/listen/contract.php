@@ -48,8 +48,8 @@ $config = [
     'sms_forwarder_time_tolerance' => 30,
 ];
 
-/** 生成一条公众号消息信封；首行为 topline，其余为 lines。 */
-$envelope = static function (string $account, string $title, array $rows, int $time): array {
+/** 生成一条公众号消息信封；首行为 topline，其余为 lines。pubTime 非空时写入到账/发布时间。 */
+$envelope = static function (string $account, string $title, array $rows, int $time, ?int $pubTime = null): array {
     $topline = '<topline><key><word><![CDATA[' . $rows[0][0] . ']]></word></key>'
         . '<value><word><![CDATA[' . $rows[0][1] . ']]></word></value></topline>';
     $lines = '';
@@ -57,11 +57,13 @@ $envelope = static function (string $account, string $title, array $rows, int $t
         $lines .= '<line><key><word><![CDATA[' . $row[0] . ']]></word></key>'
             . '<value><word><![CDATA[' . $row[1] . ']]></word></value></line>';
     }
+    $item = $pubTime === null ? '' : '<item><pub_time>' . $pubTime . '</pub_time></item>';
     $xml = '<msg><fromusername><![CDATA[' . $account . ']]></fromusername>'
         . '<appinfo><appname><![CDATA[微信收款助手]]></appname></appinfo>'
         . '<appmsg><title><![CDATA[' . $title . ']]></title><mmreader>'
         . '<category><name><![CDATA[微信收款助手]]></name></category>'
         . '<publisher><username><![CDATA[' . $account . ']]></username></publisher>'
+        . $item
         . '<template_detail><line_content>' . $topline . '<lines>' . $lines . '</lines>'
         . '</line_content></template_detail></mmreader></appmsg></msg>';
 
@@ -136,6 +138,25 @@ $record = $reader->pc(
 $check('店员消息金额', $record['amount'] === 400, (string) $record['amount']);
 $check('店员消息备注', $record['remark'] === '3165', var_export($record['remark'], true));
 $check('店员消息事件键', preg_match('/^WX[0-9a-f]{40}$/D', $record['event_key']) === 1, $record['event_key']);
+// 1.0 到账时间取公众号消息 pub_time（早于外层 createTime），精简证据仍保留 pub_time
+$pubEnvelope = $envelope($receipt, '[店员消息]收款到账4.00元', [
+    ['收款金额', '￥4.00'],
+    ['收款店铺', '示例店铺'],
+    ['备注', '3165'],
+    ['说明', '已存入店长示例(**闽)的经营账户'],
+], $now, $now - 120);
+$pubRecord = $reader->pc($receipt, $pubEnvelope, 'chan-test', $now);
+$check(
+    '到账时间取 pub_time',
+    $pubRecord['paid_at'] === date('Y-m-d H:i:s', $now - 120),
+    (string) $pubRecord['paid_at'],
+);
+$compacted = $app->make(app\common\sdk\listen\ListenEvidence::class)->compact([
+    'from' => $receipt,
+    'content' => json_encode($pubEnvelope, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
+]);
+$compactedXml = json_decode($compacted['content'], true, 64, JSON_THROW_ON_ERROR)['message']['content'] ?? '';
+$check('精简证据保留 pub_time', str_contains($compactedXml, '<pub_time>' . ($now - 120) . '</pub_time>'), $compactedXml);
 // 1.1 已确认真实店员消息只入经营账户；入零钱的说明不作为店员到账
 try {
     $reader->pc(

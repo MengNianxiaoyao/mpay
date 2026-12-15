@@ -167,13 +167,11 @@ final class WechatListenReader
         if ($cents !== $this->cents($fieldMoney[1])) {
             throw new ReceiptMessageException('unsupported_message');
         }
-        $timestamp = $message['createTime'];
         if ($template['paid_at'] !== null) {
-            $date = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $fields[$template['paid_at']] ?? '');
-            if (!$date || $date->format('Y-m-d H:i:s') !== $fields[$template['paid_at']]) {
-                throw new ReceiptMessageException('invalid_message');
-            }
-            $timestamp = $date->getTimestamp();
+            $timestamp = $this->fieldTime($fields[$template['paid_at']] ?? '');
+        } else {
+            // 店员消息等模板取公众号消息 pub_time 作为到账时间，缺失时才回退外层 createTime。
+            $timestamp = $this->publishedAt($xpath, $now) ?? $message['createTime'];
         }
         $key = $payload['delivery']['messageKey'] ?? '';
         $parts = is_string($key) ? explode(':', $key) : [];
@@ -195,7 +193,43 @@ final class WechatListenReader
         return $this->record($reference, $cents, $timestamp, $remark === '' ? null : $remark);
     }
 
-    /** 用于拒绝原因的字段名列表，不参与判定。 */
+    /** 明细里的到账时间（赞赏模板）：严格格式 Y-m-d H:i:s。 */
+    private function fieldTime(string $value): int
+    {
+        $date = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $value);
+        if (!$date || $date->format('Y-m-d H:i:s') !== $value) {
+            throw new ReceiptMessageException('invalid_message');
+        }
+        return $date->getTimestamp();
+    }
+
+    /** 公众号消息的到账/发布时间：item 与 template_header 的 pub_time（秒级），缺省返回 null。 */
+    private function publishedAt(DOMXPath $xpath, int $now): ?int
+    {
+        foreach (
+            ['/msg/appmsg/mmreader/item/pub_time', '/msg/appmsg/mmreader/template_header/pub_time']
+            as $path
+        ) {
+            $found = $xpath->query($path);
+            if ($found === false || $found->length === 0) {
+                continue;
+            }
+            if ($found->length !== 1) {
+                throw new ReceiptMessageException('invalid_message');
+            }
+            $raw = trim($found->item(0)->textContent);
+            if ($raw === '') {
+                continue;
+            }
+            if (!ctype_digit($raw) || (int) $raw < 1 || (int) $raw > $now + 300) {
+                throw new ReceiptMessageException('invalid_message');
+            }
+            return (int) $raw;
+        }
+        return null;
+    }
+
+    /** 拒绝原因字段名列表，不参与判定。 */
     public function pcFields(array $payload): array
     {
         $xml = $payload['message']['content'] ?? null;
