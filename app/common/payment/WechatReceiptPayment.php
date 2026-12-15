@@ -3,10 +3,20 @@ declare(strict_types=1);
 
 namespace app\common\payment;
 
+use DOMDocument;
+use DOMNode;
+use DOMXPath;
+use DateTimeImmutable;
+use InvalidArgumentException;
+use JsonException;
+use RuntimeException;
 use app\common\base\BasePayment;
 use app\common\constant\ApiResponseConstant;
-use app\common\constant\TradeConstant;
+use app\common\dto\payment\PaymentConfirmation;
+use app\common\dto\payment\PaymentRequest;
+use app\common\dto\payment\PaymentResult;
 use app\common\interface\PaymentInterface;
+use app\common\interface\PaymentOrderInterface;
 use app\common\sdk\wechat\WechatMessageXml;
 use app\common\util\Clock;
 use app\common\util\Money;
@@ -14,19 +24,6 @@ use app\common\validation\SmsForwarderValidator;
 use app\exception\BusinessException;
 use app\exception\ReceiptMessageException;
 use app\exception\UnsupportedPaymentOperationException;
-use app\model\payment\PayOrder;
-use app\repository\payment\config\PaymentChannelRepository;
-use app\repository\payment\trade\BizOrderRepository;
-use app\repository\payment\trade\PayOrderRepository;
-use DateTimeImmutable;
-use DOMDocument;
-use DOMNode;
-use DOMXPath;
-use InvalidArgumentException;
-use JsonException;
-use LogicException;
-use RuntimeException;
-use think\facade\Db;
 use think\Request;
 use think\Response;
 
@@ -115,101 +112,65 @@ final class WechatReceiptPayment extends BasePayment implements PaymentInterface
     ];
 
     public function __construct(
-        private readonly PayOrderRepository $orders,
-        private readonly BizOrderRepository $businessOrders,
-        private readonly PaymentChannelRepository $channels,
         private readonly Clock $clock,
         private readonly SmsForwarderValidator $notificationValidator,
         private readonly WechatMessageXml $xml,
     ) {}
 
-    /** 按当前通道准备识别值并生成静态码材料；事务提交后返回 pending，不推进交易成功。 */
-    public function pay(array $order): array
+    public function requiresReceipt(): bool
     {
-        $prepared = $this->prepareReceipt($order['pay_no'], $order['channel_id']);
-        $meta = $this->receiptMeta($prepared['ext_json']);
-        return [
-            'status' => 'pending',
-            'pay_no' => $order['pay_no'],
-            'paid_amount' => null,
-            'chan_order_no' => null,
-            'chan_trade_no' => null,
-            'pay_type' => $order['pay_type_code'],
-            'pay_product' => 'wechat_qrcode',
-            'pay_action' => 'display_qrcode',
-            'presentation' => [
+        return true;
+    }
+
+    /** 按当前通道准备识别值并生成静态码材料；事务提交后返回 pending，不推进交易成功。 */
+    public function pay(PaymentRequest $order, PaymentOrderInterface $access): PaymentResult
+    {
+        $meta = $this->prepareReceipt($order, $access);
+        return PaymentResult::pending(
+            $order->payNo,
+            $order->payType,
+            'wechat_qrcode',
+            'display_qrcode',
+            [
                 'pay_page' => 'page',
                 'pay_params' => [
                     '_page' => 'receiptQrcode',
                     'qrcode_content' => $this->getConfig('receipt_qrcode_content') ?: null,
-                    'qrcode_image_url' => $order['assets']['receipt_qrcode_image'] ?? null,
+                    'qrcode_image_url' => $order->assets['receipt_qrcode_image'] ?? null,
                     'instruction' => $meta['match_mode'] === 'remark' ? 'manual_remark' : 'scan',
                     'remark' => $meta['remark'],
                 ],
             ],
-        ];
+        );
     }
 
-    /**
-     * 先保存原金额，再把 pay_amount 改为识别金额；刷新/执行恢复复用同一份准备结果。
-     * 插件由派发服务在事务外调用，本方法拥有自己的数据库事务，锁顺序与生命周期一致。
-     */
-    private function prepareReceipt(string $payNo, string $channelId): PayOrder
+    /** 插件在核心提供的通道锁内分配识别值，重入只使用原单快照。 */
+    private function prepareReceipt(PaymentRequest $order, PaymentOrderInterface $access): array
     {
-        $observed = $this->orders->find($payNo) ?? throw new RuntimeException('收款支付单不存在');
-        return Db::transaction(function () use ($observed, $payNo, $channelId): PayOrder {
-            $biz = $this->businessOrders->lock($observed['biz_no']);
-            $pay = $this->orders->lock($payNo);
-            // 同一通道跨应用、跨配置版本使用同一行锁；不反向锁其他订单。
-            $this->channels->lock($pay['channel_id']);
-            if ($pay['channel_id'] !== $channelId || $pay['biz_no'] !== $biz['biz_no']) {
-                throw new LogicException('插件与支付单通道不一致');
-            }
-            $ext = $pay['ext_json'] ?? [];
-            if ($this->receiptMeta($ext) !== null) {
-                return $pay;
-            }
-            $now = $this->clock->now()->format('Y-m-d H:i:s');
-            if (
-                !in_array(
-                    (int) $pay['status'],
-                    [TradeConstant::ORDER_STATUS_CREATED, TradeConstant::ORDER_STATUS_PAYING],
-                    true,
-                ) ||
-                $pay['expire_at'] <= $now
-            ) {
-                throw new BusinessException(
-                    '支付单不能继续准备收款',
-                    ApiResponseConstant::CONFLICT,
-                );
-            }
+        $prepared = $access->prepare(function (iterable $pending, DateTimeImmutable $now) use ($order): array {
             $expiresAt = min(
-                $pay['expire_at'],
-                $this->clock
-                    ->now()
+                $order->expireAt,
+                $now
                     ->modify('+' . $this->getConfig('receipt_valid_seconds', 300) . ' seconds')
                     ->format('Y-m-d H:i:s'),
             );
-            $original = (int) $biz['order_amount'];
-            Money::assertRange($original);
+            $original = $order->orderAmount;
             $mode = $this->getConfig('receipt_match_mode', 'amount');
-            if ($original < 1 || !in_array($mode, ['amount', 'remark'], true)) {
+            if (!in_array($mode, ['amount', 'remark'], true)) {
                 throw new BusinessException(
-                    '收款金额或匹配方式无效',
+                    '收款匹配方式无效',
                     ApiResponseConstant::VALIDATION_FAILED,
                 );
             }
             $amounts = [];
             $amountMode = [];
             $remarks = [];
-            foreach ($this->orders->channelPending($pay['channel_id'], $payNo, $now) as $other) {
-                $meta = $this->receiptMeta($other['ext_json'] ?? []);
-                if ($meta === null) {
-                    continue;
-                }
-                $amounts[$meta['receipt_amount']] = true;
-                if ($meta['match_mode'] === 'amount') {
-                    $amountMode[$meta['receipt_amount']] = true;
+            foreach ($pending as $other) {
+                // 同通道其他实现只公开占用金额，不能解释其私有字段。
+                $meta = $this->receiptMeta($other);
+                $amounts[$other['pay_amount']] = true;
+                if ($meta === null || $meta['match_mode'] === 'amount') {
+                    $amountMode[$other['pay_amount']] = true;
                 } else {
                     $remarks[$meta['remark']] = true;
                 }
@@ -253,77 +214,61 @@ final class WechatReceiptPayment extends BasePayment implements PaymentInterface
                     );
                 }
             }
-            $ext['personal_receipt'] = array_replace($ext['personal_receipt'] ?? [], [
-                'original_amount' => $original,
-                'receipt_amount' => $amount,
-                'match_mode' => $mode,
-                'remark' => $remark,
-            ]);
-            $this->orders->saveReceiptContext($payNo, $amount, $ext, $expiresAt, $now);
-            $this->businessOrders->shortenExpiry($biz['biz_no'], $expiresAt);
-            return $this->orders->find($payNo) ??
-                throw new RuntimeException('收款准备结果不可读取');
+            return [
+                'pay_amount' => $amount,
+                'expire_at' => $expiresAt,
+                'plugin_data' => ['match_mode' => $mode, 'remark' => $remark],
+            ];
         });
+        return $this->receiptMeta([
+            'order_amount' => $order->orderAmount,
+            'pay_amount' => $prepared['pay_amount'],
+            'plugin_data' => $prepared['plugin_data'],
+        ]) ?? throw new RuntimeException('收款准备快照缺失');
     }
 
-    /**
-     * 本插件自己的准备快照；无识别字段表示尚未准备，部分字段缺失不能重新分配。
-     * @param array<string,mixed> $extension 已按订单定位取得的扩展数据。
-     * @return array{original_amount:int,receipt_amount:int,match_mode:string,remark:?string}|null
-     */
-    private function receiptMeta(array $extension): ?array
+    /** 金额取标准快照，识别方式及备注由插件解释。 */
+    private function receiptMeta(array $pay): ?array
     {
-        $meta = $extension['personal_receipt'] ?? [];
-        if (!is_array($meta)) {
-            throw new RuntimeException('收款准备快照无效');
-        }
-        if (
-            array_intersect(
-                ['original_amount', 'receipt_amount', 'match_mode', 'remark'],
-                array_keys($meta),
-            ) === []
-        ) {
+        if ($pay['plugin_data'] === []) {
             return null;
         }
+        $meta = [
+            'order_amount' => $pay['order_amount'],
+            'pay_amount' => $pay['pay_amount'],
+        ] + $pay['plugin_data'];
         if (
-            !is_int($meta['original_amount'] ?? null) ||
-            !is_int($meta['receipt_amount'] ?? null) ||
-            $meta['original_amount'] < 1 ||
-            $meta['receipt_amount'] < $meta['original_amount'] ||
             !in_array($meta['match_mode'] ?? null, ['amount', 'remark'], true) ||
             !array_key_exists('remark', $meta) ||
             ($meta['match_mode'] === 'remark' &&
                 (!is_string($meta['remark']) ||
                     !preg_match('/^[0-9]{4}$/D', $meta['remark']) ||
-                    $meta['receipt_amount'] !== $meta['original_amount'])) ||
+                    $meta['pay_amount'] !== $meta['order_amount'])) ||
             ($meta['match_mode'] === 'amount' && $meta['remark'] !== null)
         ) {
             throw new RuntimeException('收款准备快照不完整');
         }
-        Money::assertRange($meta['receipt_amount']);
         return $meta;
     }
 
-    /** @return array<string,mixed> 仅表达插件所选订单与来源证据，不代表订单已在数据库确认。 */
+    /** 交付已认证、已匹配的一条证据，最终由核心确认到账。 */
     private function receiptResult(
-        PayOrder $pay,
+        array $pay,
         array $record,
         array $raw,
         string $receivedAt,
-    ): array {
-        return [
-            'status' => 'success',
-            'pay_no' => $pay['pay_no'],
-            'paid_amount' => $pay->originalAmount(),
-            'chan_order_no' =>
-                $record['trade_no'] ?? ($pay['channel_order_no'] ?? $record['event_key']),
-            'chan_trade_no' => $record['trade_no'],
-            'pay_type' => $record['pay_type'],
-            'received_amount' => $record['amount'],
-            'paid_at' => $record['paid_at'] ?? ($pay['paid_at'] ?? $receivedAt),
-            'event_key' => $record['event_key'],
-            'raw' => $raw,
-        ];
+    ): PaymentConfirmation {
+        return new PaymentConfirmation(
+            payNo: $pay['pay_no'],
+            orderAmount: $pay['order_amount'],
+            channelOrderNo: $record['trade_no'] ?? ($pay['channel_order_no'] ?? $record['event_key']),
+            channelTradeNo: $record['trade_no'],
+            payType: $record['pay_type'],
+            receivedAmount: $record['amount'],
+            paidAt: $record['paid_at'] ?? ($pay['paid_at'] ?? $receivedAt),
+            eventKey: $record['event_key'],
+            raw: $raw,
+        );
     }
 
     /**
@@ -331,34 +276,24 @@ final class WechatReceiptPayment extends BasePayment implements PaymentInterface
      *
      * @param array{amount:int,paid_at:?string,trade_no:?string,remark:?string,pay_type:string,event_key:string} $record
      */
-    private function locateReceipt(array $record, string $channelId, string $receivedAt): PayOrder
+    private function locateReceipt(array $record, PaymentOrderInterface $access, string $receivedAt): array
     {
-        if ($channelId === '') {
-            throw new LogicException('服务未注入通道');
-        }
-        $known = $this->orders->successfulForEvent(
-            $channelId,
-            $this->getCode(),
-            $record['event_key'],
-        );
+        $known = $access->successfulForEvent($record['event_key']);
         if ($known !== null) {
             return $known;
         }
         $candidates = [];
         foreach (
-            $this->orders->receiptCandidates(
-                $channelId,
-                $this->getCode(),
+            $access->receiptCandidates(
                 $record['amount'],
                 $record['paid_at'] ?? $receivedAt,
-                $receivedAt,
             )
             as $pay
         ) {
-            $meta = $this->receiptMeta($pay['ext_json'] ?? []);
+            $meta = $this->receiptMeta($pay);
             if (
                 $meta !== null &&
-                $meta['receipt_amount'] === $record['amount'] &&
+                $meta['pay_amount'] === $record['amount'] &&
                 ($meta['match_mode'] === 'amount' || $meta['remark'] === $record['remark'])
             ) {
                 $candidates[] = $pay;
@@ -376,18 +311,6 @@ final class WechatReceiptPayment extends BasePayment implements PaymentInterface
         return $candidates[0];
     }
 
-    /** 监听来源不调用上游订单查询；到账仍经通知或采集确认，不以本地材料证明成功。 */
-    public function query(array $order): array
-    {
-        return [
-            'status' => 'pending',
-            'pay_no' => $order['pay_no'],
-            'paid_amount' => null,
-            'chan_order_no' => $order['chan_order_no'] ?? null,
-            'chan_trade_no' => $order['chan_trade_no'] ?? null,
-        ];
-    }
-
     /** 静态码没有上游订单可撤销；结果仅供服务结束本地等待。 */
     public function close(array $order): array
     {
@@ -398,11 +321,6 @@ final class WechatReceiptPayment extends BasePayment implements PaymentInterface
         ];
     }
 
-    /** 码牌监听没有原路退款接口，人工退款不伪造成插件退款成功。 */
-    public function refund(array $order): array
-    {
-        throw new UnsupportedPaymentOperationException();
-    }
     /** 手机与 PC 监听工具共用纯文本 200；仅由服务在交易确认完成后调用。 */
     public function notifySuccess(): string|Response
     {
@@ -415,9 +333,9 @@ final class WechatReceiptPayment extends BasePayment implements PaymentInterface
         return '400：' . mb_strcut($message, 0, 4000, 'UTF-8');
     }
 
-    public function notify(Request|array $payload, array $context): array
+    public function notify(Request|array $payload, array $context, ?PaymentOrderInterface $access): array
     {
-        if (!($payload instanceof Request)) {
+        if (!($payload instanceof Request) || $access === null) {
             throw new UnsupportedPaymentOperationException();
         }
         $record = $this->receipt($payload, $context['channel_id']);
@@ -426,7 +344,7 @@ final class WechatReceiptPayment extends BasePayment implements PaymentInterface
         }
         return [
             $this->receiptResult(
-                $this->locateReceipt($record, $context['channel_id'], $context['received_at']),
+                $this->locateReceipt($record, $access, $context['received_at']),
                 $record,
                 $this->evidence($payload->post()),
                 $context['received_at'],
@@ -436,14 +354,14 @@ final class WechatReceiptPayment extends BasePayment implements PaymentInterface
 
     /**
      * 入库证据：PC 监听转发的消息带大量样式、图标、重复摘要和跳转链接，
-     * 整段保存会超过仓储 8KB 上限被截断。只在入库前精简，解析仍用完整原文。
+     * 整段保存会超过 8KB 上限被截断。只在入库前精简，解析仍用完整原文。
      *
      * @param array<string,mixed> $post
      * @return array<string,mixed>
      */
     private function evidence(array $post): array
     {
-        // 转发请求形如 {from, content, timestamp, sign}，content 是 wxtool 事件信封的 JSON 字符串。
+        // 转发请求形如 {from, content, timestamp, sign}，content 是 wxtool 事件信封 JSON 字符串。
         $nested = is_string($post['content'] ?? null);
         if ($nested) {
             try {
@@ -495,7 +413,7 @@ final class WechatReceiptPayment extends BasePayment implements PaymentInterface
         $document = new DOMDocument('1.0', 'UTF-8');
         $msg = $document->createElement('msg');
         $document->appendChild($msg);
-        $copy = static function (string $path, \DOMNode $target) use ($xpath, $document): void {
+        $copy = static function (string $path, DOMNode $target) use ($xpath, $document): void {
             $nodes = $xpath->query($path);
             if ($nodes === false) {
                 return;
@@ -504,9 +422,7 @@ final class WechatReceiptPayment extends BasePayment implements PaymentInterface
                 $target->appendChild($document->importNode($node, true));
             }
         };
-        $wrap = static function (string $name) use ($document): \DOMElement {
-            return $document->createElement($name);
-        };
+        $wrap = static fn(string $name): \DOMElement => $document->createElement($name);
         $appmsg = $wrap('appmsg');
         $reader = $wrap('mmreader');
         $publisher = $wrap('publisher');

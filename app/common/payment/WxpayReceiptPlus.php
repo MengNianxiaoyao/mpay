@@ -6,7 +6,12 @@ namespace app\common\payment;
 
 use app\common\base\BasePayment;
 use app\common\constant\ApiResponseConstant;
+use app\common\dto\payment\PaymentRequest;
+use app\common\dto\payment\PaymentResult;
+use app\common\dto\payment\RefundRequest;
+use app\common\dto\payment\RefundResult;
 use app\common\interface\PaymentInterface;
+use app\common\interface\PaymentOrderInterface;
 use app\common\sdk\listen\ListenContract;
 use app\common\sdk\listen\ListenEvidence;
 use app\common\sdk\listen\ListenFingerprint;
@@ -31,7 +36,7 @@ final class WxpayReceiptPlus extends BasePayment implements PaymentInterface
     protected array $paymentInfo = [
         'code' => 'wxpay_receipt_plus',
         'name' => '微信监听增强',
-        'version' => '1.0.0',
+        'version' => '1.1.0',
         'pay_types' => ['wxpay'],
         'description' =>
             '基于「微信手机/PC 收款监听」的识别增强版本：公众号模板改为规则表，金额写法与入账账户判定放宽，' .
@@ -62,9 +67,14 @@ final class WxpayReceiptPlus extends BasePayment implements PaymentInterface
         ListenContract::assertSchema($this->inner->getName(), $this->inner->getConfigSchema());
     }
 
-    public function pay(array $order): array
+    public function requiresReceipt(): bool
     {
-        return $this->inner->pay($order);
+        return $this->inner->requiresReceipt();
+    }
+
+    public function pay(PaymentRequest $order, PaymentOrderInterface $access): PaymentResult
+    {
+        return $this->inner->pay($order, $access);
     }
 
     public function query(array $order): array
@@ -77,7 +87,7 @@ final class WxpayReceiptPlus extends BasePayment implements PaymentInterface
         return $this->inner->close($order);
     }
 
-    public function refund(array $order): array
+    public function refund(RefundRequest $order): RefundResult
     {
         return $this->inner->refund($order);
     }
@@ -97,11 +107,11 @@ final class WxpayReceiptPlus extends BasePayment implements PaymentInterface
      *
      * @param Request|array<string,mixed> $payload
      * @param array{channel_id:string,received_at:string,pay_no?:string} $context
-     * @return list<array<string,mixed>>
+     * @return list<\app\common\dto\payment\PaymentConfirmation>|array{listening:bool,package_name:string,device_name:string,client:string}
      */
-    public function notify(Request|array $payload, array $context): array
+    public function notify(Request|array $payload, array $context, ?PaymentOrderInterface $access): array
     {
-        if (!($payload instanceof Request)) {
+        if (!($payload instanceof Request) || $access === null) {
             throw new UnsupportedPaymentOperationException();
         }
         try {
@@ -142,7 +152,7 @@ final class WxpayReceiptPlus extends BasePayment implements PaymentInterface
             throw $this->reject($payload, $error);
         }
         $receivedAt = (string) $context['received_at'];
-        $pay = $this->locator->locate($channelId, $this->getCode(), $record, $receivedAt);
+        $pay = $this->locator->locate($access, $record, $receivedAt);
         return [
             $this->locator->result($pay, $record, $this->evidence->compact($payload->post()), $receivedAt),
         ];

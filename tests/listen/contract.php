@@ -3,18 +3,22 @@
 declare(strict_types=1);
 
 /**
- * 监听增强插件的可重复检查：模板回放、拒绝指纹、配置契约与插件发现。
+ * 监听增强插件的可重复检查：模板回放、拒绝指纹、配置契约、下单分配与确认 DTO。
  *
  * 用法（容器内）：docker exec mpay-php php /var/www/html/tests/listen/contract.php
  * 合并上游后先跑本脚本；任何 FAIL 都表示 WechatReceiptPayment / AlipayReceiptPayment
- * 的模板或配置字段已变化，需要先适配再启用通道。
+ * 的模板、配置字段或插件接口已变化，需要先适配再启用通道。
  */
 
+use app\common\dto\payment\PaymentConfirmation;
+use app\common\dto\payment\PaymentRequest;
+use app\common\interface\PaymentOrderInterface;
 use app\common\payment\AlipayReceiptPlus;
 use app\common\payment\WxpayReceiptPlus;
 use app\common\sdk\listen\AlipayListenReader;
 use app\common\sdk\listen\ListenContract;
 use app\common\sdk\listen\ListenFingerprint;
+use app\common\sdk\listen\ListenLocator;
 use app\common\sdk\listen\WechatListenReader;
 use app\exception\BusinessException;
 use app\exception\ReceiptMessageException;
@@ -34,6 +38,14 @@ $check = static function (string $name, bool $ok, string $detail = '') use (&$fa
 };
 
 $now = 1797250600;
+$config = [
+    'receipt_match_mode' => 'remark',
+    'receipt_valid_seconds' => 600,
+    'amount_offset_max' => 99,
+    'receipt_qrcode_content' => 'https://example.invalid/qr',
+    'sms_forwarder_secret' => 'contract-test-secret',
+    'sms_forwarder_time_tolerance' => 30,
+];
 
 /** 生成一条公众号消息信封；首行为 topline，其余为 lines。 */
 $envelope = static function (string $account, string $title, array $rows, int $time): array {
@@ -71,6 +83,30 @@ $envelope = static function (string $account, string $title, array $rows, int $t
             'messageKey' => '1:' . $account . ':' . ($time * 1000) . ':' . $time . ':89',
         ],
     ];
+};
+
+/** 仅实现本次派发需要的只读授权；准备回调直接返回分配结果。 */
+$access = static function (array $pending, string $now): PaymentOrderInterface {
+    return new class($pending, $now) implements PaymentOrderInterface {
+        public function __construct(private array $pending, private string $now) {}
+        public function prepare(callable $allocate): array
+        {
+            return $allocate($this->pending, new DateTimeImmutable($this->now));
+        }
+        public function savePluginData(array $data): void {}
+        public function receiptCandidates(int $amount, string $paidAt, ?string $paidUntil = null): iterable
+        {
+            foreach ($this->pending as $row) {
+                if ($row['pay_amount'] === $amount) {
+                    yield $row;
+                }
+            }
+        }
+        public function successfulForEvent(string $eventKey): ?array
+        {
+            return null;
+        }
+    };
 };
 
 $reader = $app->make(WechatListenReader::class);
@@ -183,11 +219,115 @@ try {
 // 7. init 在字段齐全时通过
 foreach ([WxpayReceiptPlus::class, AlipayReceiptPlus::class] as $class) {
     try {
-        $app->make($class, [], true)->init([]);
-        $check($class . ' init', true);
+        $plugin = $app->make($class, [], true);
+        $plugin->init($config);
+        $check($class . ' init', $plugin->requiresReceipt() === true);
     } catch (Throwable $error) {
         $check($class . ' init', false, $error->getMessage());
     }
+}
+
+// 8. 下单分配仍由内嵌插件执行：备注模式分配到四位备注与展示材料
+$wx = $app->make(WxpayReceiptPlus::class, [], true);
+$wx->init($config);
+$request = new PaymentRequest(
+    payNo: 'P2026121421253993445',
+    bizNo: 'B1',
+    channelId: '4',
+    payType: 'wxpay',
+    orderAmount: 400,
+    subject: '检查',
+    expireAt: '2026-12-14 22:00:00',
+    notifyUrl: 'https://mpay.example/api/pay/4/notify',
+    returnUrl: 'https://mpay.example/cashier/pay/x',
+    clientIp: null,
+    device: 'pc',
+    submitType: 'page',
+    assets: [],
+    pluginData: [],
+    isRetry: false,
+);
+$result = $wx->pay($request, $access([], '2026-12-14 21:25:00'));
+$params = $result->presentation['pay_params'] ?? [];
+$check(
+    '微信增强下单分配备注',
+    $result->action === 'display_qrcode' &&
+        ($params['instruction'] ?? null) === 'manual_remark' &&
+        preg_match('/^[0-9]{4}$/D', (string) ($params['remark'] ?? '')) === 1,
+    json_encode($params, JSON_UNESCAPED_UNICODE),
+);
+
+$ali = $app->make(AlipayReceiptPlus::class, [], true);
+$ali->init($config);
+$aliResult = $ali->pay(
+    new PaymentRequest(
+        payNo: 'P2026121421253993446',
+        bizNo: 'B2',
+        channelId: '5',
+        payType: 'alipay',
+        orderAmount: 400,
+        subject: '检查',
+        expireAt: '2026-12-14 22:00:00',
+        notifyUrl: 'https://mpay.example/api/pay/5/notify',
+        returnUrl: 'https://mpay.example/cashier/pay/y',
+        clientIp: null,
+        device: 'mobile',
+        submitType: 'page',
+        assets: [],
+        pluginData: [],
+        isRetry: false,
+    ),
+    $access([], '2026-12-14 21:25:00'),
+);
+$aliParams = $aliResult->presentation['pay_params'] ?? [];
+$check(
+    '支付宝增强下单分配备注',
+    $aliResult->product === 'alipay_qrcode' &&
+        ($aliParams['instruction'] ?? null) === 'manual_remark' &&
+        preg_match('/^[0-9]{4}$/D', (string) ($aliParams['remark'] ?? '')) === 1,
+    json_encode($aliParams, JSON_UNESCAPED_UNICODE),
+);
+
+// 9. 回调定位与确认 DTO：只按只读候选和插件私有数据匹配
+$record = $reader->pc(
+    $receipt,
+    $envelope($receipt, '[店员消息]收款到账4.00元', [
+        ['收款金额', '￥4.00'],
+        ['收款店铺', '示例店铺'],
+        ['备注', '3165'],
+        ['说明', '已存入店长示例(**闽)的经营账户'],
+    ], $now),
+    'chan-test',
+    $now,
+);
+$locator = $app->make(ListenLocator::class);
+$candidate = [
+    'pay_no' => 'P2026121421253993445',
+    'order_amount' => 400,
+    'pay_amount' => 400,
+    'plugin_data' => ['match_mode' => 'remark', 'remark' => '3165'],
+    'channel_order_no' => null,
+    'paid_at' => null,
+];
+$located = $locator->locate($access([$candidate], '2026-12-14 21:25:00'), $record, '2026-12-14 21:26:43');
+$check('定位唯一候选', ($located['pay_no'] ?? null) === 'P2026121421253993445', var_export($located, true));
+$confirmation = $locator->result($located, $record, ['from' => $receipt], '2026-12-14 21:26:43');
+$check(
+    '确认 DTO',
+    $confirmation instanceof PaymentConfirmation &&
+        $confirmation->orderAmount === 400 &&
+        $confirmation->receivedAmount === 400 &&
+        $confirmation->eventKey === $record['event_key'] &&
+        $confirmation->channelOrderNo === $record['event_key'],
+    $confirmation->payNo,
+);
+$wrong = $candidate;
+$wrong['plugin_data']['remark'] = '9999';
+try {
+    $locator->locate($access([$wrong], '2026-12-14 21:25:00'), $record, '2026-12-14 21:26:43');
+    $check('备注不符拒绝', false);
+} catch (BusinessException $error) {
+    $check('备注不符拒绝', str_contains($error->getMessage(), '备注=3165'), $error->getMessage());
 }
 
 echo $failed === 0 ? "ALL PASS\n" : 'FAILED ' . $failed . "\n";

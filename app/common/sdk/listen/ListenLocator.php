@@ -5,49 +5,40 @@ declare(strict_types=1);
 namespace app\common\sdk\listen;
 
 use app\common\constant\ApiResponseConstant;
-use app\common\util\Money;
+use app\common\dto\payment\PaymentConfirmation;
+use app\common\interface\PaymentOrderInterface;
 use app\exception\BusinessException;
-use app\model\payment\PayOrder;
-use app\repository\payment\trade\PayOrderRepository;
-use LogicException;
 use RuntimeException;
 
 /**
- * 监听消息定位待付款单：只读取识别快照，不推进交易，也不写流水。
+ * 监听消息定位待付款单：只通过本次派发的只读授权读取候选，不推进交易，也不写流水。
  * 与 wxpay_receipt、alipay_receipt 相同的唯一候选规则，拒绝原因带上金额、备注和候选数。
  */
 final class ListenLocator
 {
-    public function __construct(private readonly PayOrderRepository $orders) {}
-
     /**
      * @param array{amount:int,paid_at:?string,trade_no:?string,remark:?string,pay_type:string,event_key:string} $record
+     * @return array<string,mixed> 本次派发的只读订单快照
      * @throws BusinessException 没有唯一候选时拒绝；消息本身仍需由确认服务完成交易核验
      */
-    public function locate(string $channelId, string $plugin, array $record, string $receivedAt): PayOrder
+    public function locate(PaymentOrderInterface $access, array $record, string $receivedAt): array
     {
-        if ($channelId === '') {
-            throw new LogicException('服务未注入通道');
-        }
-        $known = $this->orders->successfulForEvent($channelId, $plugin, $record['event_key']);
+        $known = $access->successfulForEvent($record['event_key']);
         if ($known !== null) {
             return $known;
         }
         $candidates = [];
         foreach (
-            $this->orders->receiptCandidates(
-                $channelId,
-                $plugin,
+            $access->receiptCandidates(
                 $record['amount'],
                 $record['paid_at'] ?? $receivedAt,
-                $receivedAt,
             )
             as $pay
         ) {
-            $meta = $this->meta($pay['ext_json'] ?? []);
+            $meta = $this->meta($pay);
             if (
                 $meta !== null &&
-                $meta['receipt_amount'] === $record['amount'] &&
+                $meta['pay_amount'] === $record['amount'] &&
                 ($meta['match_mode'] === 'amount' || $meta['remark'] === $record['remark'])
             ) {
                 $candidates[] = $pay;
@@ -66,25 +57,23 @@ final class ListenLocator
     }
 
     /**
+     * @param array<string,mixed> $pay 本次派发的只读订单快照
      * @param array{amount:int,paid_at:?string,trade_no:?string,remark:?string,pay_type:string,event_key:string} $record
-     * @param array<string,mixed> $raw 已在入库前精简的来源证据
-     * @return array<string,mixed>
+     * @param array<string,mixed>|string $raw 已在入库前精简的来源证据
      */
-    public function result(PayOrder $pay, array $record, array $raw, string $receivedAt): array
+    public function result(array $pay, array $record, array|string $raw, string $receivedAt): PaymentConfirmation
     {
-        return [
-            'status' => 'success',
-            'pay_no' => $pay['pay_no'],
-            'paid_amount' => $pay->originalAmount(),
-            'chan_order_no' =>
-                $record['trade_no'] ?? ($pay['channel_order_no'] ?? $record['event_key']),
-            'chan_trade_no' => $record['trade_no'],
-            'pay_type' => $record['pay_type'],
-            'received_amount' => $record['amount'],
-            'paid_at' => $record['paid_at'] ?? ($pay['paid_at'] ?? $receivedAt),
-            'event_key' => $record['event_key'],
-            'raw' => $raw,
-        ];
+        return new PaymentConfirmation(
+            payNo: $pay['pay_no'],
+            payType: $record['pay_type'],
+            orderAmount: (int) $pay['order_amount'],
+            receivedAmount: $record['amount'],
+            paidAt: $record['paid_at'] ?? ($pay['paid_at'] ?? $receivedAt),
+            channelOrderNo: $record['trade_no'] ?? ($pay['channel_order_no'] ?? $record['event_key']),
+            channelTradeNo: $record['trade_no'],
+            eventKey: $record['event_key'],
+            raw: $raw,
+        );
     }
 
     /** 拒绝原因只含识别值，不含平台正文；金额按元展示便于对照收款通知。 */
@@ -100,41 +89,35 @@ final class ListenLocator
     }
 
     /**
-     * 与收款准备写入的快照同构；部分字段缺失说明快照损坏，不能当普通未匹配处理。
+     * 订单快照由核心提供，识别方式与备注属于本插件私有数据；部分字段缺失说明快照损坏。
      *
-     * @param array<string,mixed> $extension
-     * @return array{original_amount:int,receipt_amount:int,match_mode:string,remark:?string}|null
+     * @param array<string,mixed> $pay
+     * @return array{match_mode:string,remark:?string,order_amount:int,pay_amount:int}|null
      */
-    private function meta(array $extension): ?array
+    private function meta(array $pay): ?array
     {
-        $meta = $extension['personal_receipt'] ?? [];
-        if (!is_array($meta)) {
+        $plugin = $pay['plugin_data'] ?? [];
+        if (!is_array($plugin)) {
             throw new RuntimeException('收款准备快照无效');
         }
-        if (
-            array_intersect(
-                ['original_amount', 'receipt_amount', 'match_mode', 'remark'],
-                array_keys($meta),
-            ) === []
-        ) {
+        if ($plugin === []) {
             return null;
         }
+        $meta = [
+            'order_amount' => (int) ($pay['order_amount'] ?? 0),
+            'pay_amount' => (int) ($pay['pay_amount'] ?? 0),
+        ] + $plugin;
         if (
-            !is_int($meta['original_amount'] ?? null) ||
-            !is_int($meta['receipt_amount'] ?? null) ||
-            $meta['original_amount'] < 1 ||
-            $meta['receipt_amount'] < $meta['original_amount'] ||
             !in_array($meta['match_mode'] ?? null, ['amount', 'remark'], true) ||
             !array_key_exists('remark', $meta) ||
             ($meta['match_mode'] === 'remark' &&
                 (!is_string($meta['remark']) ||
                     !preg_match('/^[0-9]{4}$/D', $meta['remark']) ||
-                    $meta['receipt_amount'] !== $meta['original_amount'])) ||
+                    $meta['pay_amount'] !== $meta['order_amount'])) ||
             ($meta['match_mode'] === 'amount' && $meta['remark'] !== null)
         ) {
             throw new RuntimeException('收款准备快照不完整');
         }
-        Money::assertRange($meta['receipt_amount']);
         return $meta;
     }
 }
