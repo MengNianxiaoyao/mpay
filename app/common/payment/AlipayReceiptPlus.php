@@ -36,7 +36,7 @@ final class AlipayReceiptPlus extends BasePayment implements PaymentInterface
     protected array $paymentInfo = [
         'code' => 'alipay_receipt_plus',
         'name' => '支付宝监听增强',
-        'version' => '1.2.4',
+        'version' => '1.2.5',
         'pay_types' => ['alipay'],
         'description' =>
             '基于「支付宝手机收款监听」的识别增强版本：未识别的通知在回调日志中留下模板指纹' .
@@ -65,9 +65,9 @@ final class AlipayReceiptPlus extends BasePayment implements PaymentInterface
             'validate' => ['boolean'],
             'visible_when' => ['field' => 'receipt_match_mode', 'value' => 'remark'],
             'help' =>
-                '开启后，付款通知未带四位备注时，仅当到账时间前 300 秒内无未成功同额单、后 60 秒内无新建 ' .
-                '同额单、候选订单在到账时处于付款有效期且距到期超过 30 秒时按金额确认；无到账时间的手机通知' .
-                '按接收时间判断。多笔同额或处于窗口边界一律拒绝。仅建议在付款人常忘记填备注时开启。',
+                '开启后，付款通知未带四位备注时，仅当到账时间前一个付款有效期（付款有效期配置）内无未成功 ' .
+                '同额单、后 60 秒内无新建同额单、候选订单在到账时处于付款有效期且距到期超过 30 秒时按金额确认；' .
+                '无到账时间的手机通知按接收时间判断。多笔同额或处于窗口边界一律拒绝。仅建议在付款人常忘记填备注时开启。',
         ];
         return $schema;
     }
@@ -160,6 +160,7 @@ final class AlipayReceiptPlus extends BasePayment implements PaymentInterface
             $record,
             $receivedAt,
             $this->getConfig('remark_amount_fallback') === true,
+            (int) $this->getConfig('receipt_valid_seconds', 300),
         );
         return [
             $this->locator->result($pay, $record, $payload->post(), $receivedAt),

@@ -565,6 +565,19 @@ $oldExpired['request_at'] = '2026-12-14 19:50:00';
 $oldExpired['expire_at'] = '2026-12-14 20:05:00';
 $hitOld = $locator->locate($access([$candidate, $oldExpired], '2026-12-14 20:15:40'), $noRemark, '2026-12-14 21:26:43', true);
 $check('兜底 5 分钟窗口外旧单不阻止', ($hitOld['pay_no'] ?? null) === 'P2026121421253993445', var_export($hitOld['pay_no'] ?? null, true));
+$midExpired = $candidate;
+$midExpired['pay_no'] = 'P2026121421253993456';
+$midExpired['plugin_data']['remark'] = '6666';
+$midExpired['request_at'] = '2026-12-14 20:05:00';
+$midExpired['expire_at'] = '2026-12-14 20:13:00';
+try {
+    $locator->locate($access([$candidate, $midExpired], '2026-12-14 20:14:00'), $noRemark, '2026-12-14 21:26:43', true, 600);
+    $check('兜底保护窗口随付款有效期扩大（600 秒）拒绝', false);
+} catch (BusinessException $error) {
+    $check('兜底保护窗口随付款有效期扩大（600 秒）拒绝', str_contains($error->getMessage(), '同额订单在保护窗口内'), $error->getMessage());
+}
+$hitShort = $locator->locate($access([$candidate, $staleBlocker], '2026-12-14 20:14:00'), $noRemark, '2026-12-14 21:26:43', true, 60);
+$check('兜底保护窗口随付款有效期缩短（60 秒）放行窗口外旧单', ($hitShort['pay_no'] ?? null) === 'P2026121421253993445', var_export($hitShort['pay_no'] ?? null, true));
 $legacy = $noRemark;
 $legacy['paid_at'] = null;
 $legacyBlocker = $candidate;
