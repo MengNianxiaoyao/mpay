@@ -454,6 +454,25 @@ try {
     $check('兜底不覆盖已填错误备注', str_contains($error->getMessage(), '备注=9999'), $error->getMessage());
 }
 
+// 9.2 混合场景：多笔同额待付时，带备注按备注精确命中；无备注不误配，唯一剩余时兜底
+$candidateB = $candidate;
+$candidateB['pay_no'] = 'P2026121421253993448';
+$candidateB['plugin_data']['remark'] = '4444';
+$hitA = $locator->locate($access([$candidate, $candidateB], '2026-12-14 21:25:00'), $record, '2026-12-14 21:26:43', true);
+$check('同额多笔按备注精确命中', ($hitA['pay_no'] ?? null) === 'P2026121421253993445', var_export($hitA['pay_no'] ?? null, true));
+$hitBRecord = $record;
+$hitBRecord['remark'] = '4444';
+$hitB = $locator->locate($access([$candidate, $candidateB], '2026-12-14 21:25:00'), $hitBRecord, '2026-12-14 21:26:43', false);
+$check('同额多笔按另一备注命中', ($hitB['pay_no'] ?? null) === 'P2026121421253993448', var_export($hitB['pay_no'] ?? null, true));
+try {
+    $locator->locate($access([$candidate, $candidateB], '2026-12-14 21:25:00'), $noRemark, '2026-12-14 21:26:43', true);
+    $check('同额多笔无备注不误配', false);
+} catch (BusinessException $error) {
+    $check('同额多笔无备注不误配', str_contains($error->getMessage(), '候选=2'), $error->getMessage());
+}
+$remaining = $locator->locate($access([$candidateB], '2026-12-14 21:25:00'), $noRemark, '2026-12-14 21:26:43', true);
+$check('同额剩余唯一无备注兜底', ($remaining['pay_no'] ?? null) === 'P2026121421253993448', var_export($remaining['pay_no'] ?? null, true));
+
 // 10. 退款通知经插件入口静默确认：返回空列表，由核心记为忽略而不是拒绝
 $secret = $config['sms_forwarder_secret'];
 $timestamp = (string) (int) floor(microtime(true) * 1000);
