@@ -503,7 +503,7 @@ try {
 $remaining = $locator->locate($access([$candidateB], '2026-12-14 21:25:00'), $noRemark, '2026-12-14 21:26:43', true);
 $check('同额剩余唯一无备注兜底', ($remaining['pay_no'] ?? null) === 'P2026121421253993448', var_export($remaining['pay_no'] ?? null, true));
 
-// 9.3 兜底收紧（真实到账时间）：到账前后 60 秒保护、到账时刻剩余有效期，超过窗口的旧单不阻止
+// 9.3 兜底收紧（真实到账时间）：到账前 300 秒/后 60 秒窗口、候选当时在付款窗口、到账时刻剩余有效期
 $expiredBlocker = $candidate;
 $expiredBlocker['pay_no'] = 'P2026121421253993449';
 $expiredBlocker['plugin_data']['remark'] = '5555';
@@ -525,6 +525,17 @@ try {
 } catch (BusinessException $error) {
     $check('兜底新建同额保护拒绝', str_contains($error->getMessage(), '同额订单在保护窗口内'), $error->getMessage());
 }
+$staleBlocker = $candidate;
+$staleBlocker['pay_no'] = 'P2026121421253993453';
+$staleBlocker['plugin_data']['remark'] = '5555';
+$staleBlocker['request_at'] = '2026-12-14 20:05:00';
+$staleBlocker['expire_at'] = '2026-12-14 20:14:40';
+try {
+    $locator->locate($access([$candidate, $staleBlocker], '2026-12-14 20:14:00'), $noRemark, '2026-12-14 21:26:43', true);
+    $check('兜底迟付过期同额（5 分钟内）拒绝', false);
+} catch (BusinessException $error) {
+    $check('兜底迟付过期同额（5 分钟内）拒绝', str_contains($error->getMessage(), '同额订单在保护窗口内'), $error->getMessage());
+}
 $nearExpiry = $candidate;
 $nearExpiry['expire_at'] = '2026-12-14 20:17:00';
 try {
@@ -537,13 +548,23 @@ $lateNotice = $candidate;
 $lateNotice['expire_at'] = '2026-12-14 20:17:20';
 $hitLate = $locator->locate($access([$lateNotice], '2026-12-14 20:15:40'), $noRemark, '2026-12-14 21:26:43', true);
 $check('兜底按到账时刻判有效期，迟到通知仍可命中', ($hitLate['pay_no'] ?? null) === 'P2026121421253993445', var_export($hitLate['pay_no'] ?? null, true));
+$futureOnly = $candidate;
+$futureOnly['pay_no'] = 'P2026121421253993454';
+$futureOnly['plugin_data']['remark'] = '8888';
+$futureOnly['request_at'] = '2026-12-14 20:17:10';
+try {
+    $locator->locate($access([$futureOnly], '2026-12-14 20:15:40'), $noRemark, '2026-12-14 21:26:43', true);
+    $check('兜底先付后建单不误配', false);
+} catch (BusinessException $error) {
+    $check('兜底先付后建单不误配', str_contains($error->getMessage(), '候选订单到账时不在付款窗口'), $error->getMessage());
+}
 $oldExpired = $candidate;
 $oldExpired['pay_no'] = 'P2026121421253993451';
 $oldExpired['plugin_data']['remark'] = '7777';
-$oldExpired['request_at'] = '2026-12-14 20:05:00';
-$oldExpired['expire_at'] = '2026-12-14 20:13:00';
+$oldExpired['request_at'] = '2026-12-14 19:50:00';
+$oldExpired['expire_at'] = '2026-12-14 20:05:00';
 $hitOld = $locator->locate($access([$candidate, $oldExpired], '2026-12-14 20:15:40'), $noRemark, '2026-12-14 21:26:43', true);
-$check('兜底到账前 3 分钟旧单不阻止', ($hitOld['pay_no'] ?? null) === 'P2026121421253993445', var_export($hitOld['pay_no'] ?? null, true));
+$check('兜底 5 分钟窗口外旧单不阻止', ($hitOld['pay_no'] ?? null) === 'P2026121421253993445', var_export($hitOld['pay_no'] ?? null, true));
 $legacy = $noRemark;
 $legacy['paid_at'] = null;
 $legacyBlocker = $candidate;
@@ -556,6 +577,16 @@ try {
     $check('兜底无到账时间沿用保守窗口拒绝', false);
 } catch (BusinessException $error) {
     $check('兜底无到账时间沿用保守窗口拒绝', str_contains($error->getMessage(), '同额订单在保护窗口内'), $error->getMessage());
+}
+$legacyFuture = $candidate;
+$legacyFuture['pay_no'] = 'P2026121421253993455';
+$legacyFuture['plugin_data']['remark'] = '9999';
+$legacyFuture['request_at'] = '2026-12-14 21:27:10';
+try {
+    $locator->locate($access([$legacyFuture], '2026-12-14 21:25:00'), $legacy, '2026-12-14 21:26:43', true);
+    $check('兜底无到账时间先收后建单不误配', false);
+} catch (BusinessException $error) {
+    $check('兜底无到账时间先收后建单不误配', str_contains($error->getMessage(), '候选订单到账时不在付款窗口'), $error->getMessage());
 }
 
 // 10. 退款通知经插件入口静默确认：返回空列表，由核心记为忽略而不是拒绝
