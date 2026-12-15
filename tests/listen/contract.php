@@ -283,13 +283,19 @@ foreach (['wxpay_receipt', 'alipay_receipt'] as $code) {
     $missing = array_diff(ListenContract::REQUIRED_FIELDS, array_keys($fields));
     $check($code . ' 配置字段齐全', $missing === [], implode('、', $missing));
 }
+$wxPlusSchema = $factory->definition('wxpay_receipt_plus')->configSchema;
+$wxInnerSchema = $factory->definition('wxpay_receipt')->configSchema;
 $check(
     '微信增强配置透传',
-    $factory->definition('wxpay_receipt_plus')->configSchema === $factory->definition('wxpay_receipt')->configSchema,
+    array_slice($wxPlusSchema, 0, count($wxInnerSchema)) === $wxInnerSchema &&
+        in_array('remark_amount_fallback', array_column($wxPlusSchema, 'field'), true),
 );
+$aliPlusSchema = $factory->definition('alipay_receipt_plus')->configSchema;
+$aliInnerSchema = $factory->definition('alipay_receipt')->configSchema;
 $check(
     '支付宝增强配置透传',
-    $factory->definition('alipay_receipt_plus')->configSchema === $factory->definition('alipay_receipt')->configSchema,
+    array_slice($aliPlusSchema, 0, count($aliInnerSchema)) === $aliInnerSchema &&
+        in_array('remark_amount_fallback', array_column($aliPlusSchema, 'field'), true),
 );
 try {
     ListenContract::assertSchema('缺失字段的插件', [
@@ -412,6 +418,40 @@ try {
     $check('备注不符拒绝', false);
 } catch (BusinessException $error) {
     $check('备注不符拒绝', str_contains($error->getMessage(), '备注=3165'), $error->getMessage());
+}
+
+// 9.1 无备注金额兜底：仅通知未带四位备注、备注模式订单且通道内唯一同额时生效
+$noRemark = $record;
+$noRemark['remark'] = null;
+try {
+    $locator->locate($access([$candidate], '2026-12-14 21:25:00'), $noRemark, '2026-12-14 21:26:43');
+    $check('兜底默认关闭', false);
+} catch (BusinessException $error) {
+    $check('兜底默认关闭', str_contains($error->getMessage(), '候选=0'), $error->getMessage());
+}
+$fallbackHit = $locator->locate(
+    $access([$candidate], '2026-12-14 21:25:00'),
+    $noRemark,
+    '2026-12-14 21:26:43',
+    true,
+);
+$check('无备注唯一金额兜底', ($fallbackHit['pay_no'] ?? null) === 'P2026121421253993445', var_export($fallbackHit, true));
+$second = $candidate;
+$second['pay_no'] = 'P2026121421253993447';
+$second['plugin_data']['remark'] = '8888';
+try {
+    $locator->locate($access([$candidate, $second], '2026-12-14 21:25:00'), $noRemark, '2026-12-14 21:26:43', true);
+    $check('兜底多笔同额拒绝', false);
+} catch (BusinessException $error) {
+    $check('兜底多笔同额拒绝', str_contains($error->getMessage(), '候选=2'), $error->getMessage());
+}
+$filledWrong = $record;
+$filledWrong['remark'] = '9999';
+try {
+    $locator->locate($access([$candidate], '2026-12-14 21:25:00'), $filledWrong, '2026-12-14 21:26:43', true);
+    $check('兜底不覆盖已填错误备注', false);
+} catch (BusinessException $error) {
+    $check('兜底不覆盖已填错误备注', str_contains($error->getMessage(), '备注=9999'), $error->getMessage());
 }
 
 // 10. 退款通知经插件入口静默确认：返回空列表，由核心记为忽略而不是拒绝

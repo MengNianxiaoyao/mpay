@@ -18,11 +18,16 @@ final class ListenLocator
 {
     /**
      * @param array{amount:int,paid_at:?string,trade_no:?string,remark:?string,pay_type:string,event_key:string} $record
+     * @param bool $fallback 备注模式且通知未带四位备注时，唯一同额待付单可按金额确认
      * @return array<string,mixed> 本次派发的只读订单快照
      * @throws BusinessException 没有唯一候选时拒绝；消息本身仍需由确认服务完成交易核验
      */
-    public function locate(PaymentOrderInterface $access, array $record, string $receivedAt): array
-    {
+    public function locate(
+        PaymentOrderInterface $access,
+        array $record,
+        string $receivedAt,
+        bool $fallback = false,
+    ): array {
         $known = $access->successfulForEvent($record['event_key']);
         if ($known !== null) {
             return $known;
@@ -36,11 +41,15 @@ final class ListenLocator
             as $pay
         ) {
             $meta = $this->meta($pay);
-            if (
-                $meta !== null &&
-                $meta['pay_amount'] === $record['amount'] &&
-                ($meta['match_mode'] === 'amount' || $meta['remark'] === $record['remark'])
-            ) {
+            if ($meta === null || $meta['pay_amount'] !== $record['amount']) {
+                continue;
+            }
+            $matched =
+                $meta['match_mode'] === 'amount' ||
+                ($record['remark'] !== null && $meta['remark'] === $record['remark']) ||
+                // 无备注金额兜底：仅对备注模式订单、通知未带四位备注时生效；多笔同额仍按候选数拒绝。
+                ($fallback && $record['remark'] === null && $meta['match_mode'] === 'remark');
+            if ($matched) {
                 $candidates[] = $pay;
                 if (count($candidates) > 1) {
                     break;
