@@ -8,6 +8,7 @@ use app\common\constant\ApiResponseConstant;
 use app\common\dto\payment\PaymentConfirmation;
 use app\common\interface\PaymentOrderInterface;
 use app\exception\BusinessException;
+use DateTimeImmutable;
 use RuntimeException;
 
 /**
@@ -16,9 +17,15 @@ use RuntimeException;
  */
 final class ListenLocator
 {
+    /** 兜底时间保护：通知时间前 300 秒内仍未成功的同额订单、之后 60 秒内新建的同额订单都视为歧义。 */
+    private const FALLBACK_BLOCK_BEFORE_SECONDS = 300;
+    private const FALLBACK_BLOCK_AFTER_SECONDS = 60;
+    /** 候选订单距到期须超过该秒数，临近到期的订单不兜底。 */
+    private const FALLBACK_MIN_REMAINING_SECONDS = 30;
+
     /**
      * @param array{amount:int,paid_at:?string,trade_no:?string,remark:?string,pay_type:string,event_key:string} $record
-     * @param bool $fallback 备注模式且通知未带四位备注时，唯一同额待付单可按金额确认
+     * @param bool $fallback 备注模式且通知未带四位备注时，可在保护窗口内唯一同额时按金额确认
      * @return array<string,mixed> 本次派发的只读订单快照
      * @throws BusinessException 没有唯一候选时拒绝；消息本身仍需由确认服务完成交易核验
      */
@@ -44,25 +51,32 @@ final class ListenLocator
             if ($meta === null || $meta['pay_amount'] !== $record['amount']) {
                 continue;
             }
-            $matched =
+            if (
                 $meta['match_mode'] === 'amount' ||
-                ($record['remark'] !== null && $meta['remark'] === $record['remark']) ||
-                // 无备注金额兜底：仅对备注模式订单、通知未带四位备注时生效；多笔同额仍按候选数拒绝。
-                ($fallback && $record['remark'] === null && $meta['match_mode'] === 'remark');
-            if ($matched) {
+                ($record['remark'] !== null && $meta['remark'] === $record['remark'])
+            ) {
                 $candidates[] = $pay;
                 if (count($candidates) > 1) {
                     break;
                 }
             }
         }
-        if (count($candidates) !== 1) {
+        if (count($candidates) === 1) {
+            return $candidates[0];
+        }
+        if (count($candidates) > 1) {
             throw new BusinessException(
                 $this->reason($record, count($candidates)),
                 ApiResponseConstant::CONFLICT,
             );
         }
-        return $candidates[0];
+        if ($fallback && $record['remark'] === null) {
+            return $this->fallback($access, $record, $receivedAt);
+        }
+        throw new BusinessException(
+            $this->reason($record, 0),
+            ApiResponseConstant::CONFLICT,
+        );
     }
 
     /**
@@ -85,16 +99,63 @@ final class ListenLocator
         );
     }
 
+    /**
+     * 无备注金额兜底：在保护窗口内同额订单只有一笔、该笔仍是备注模式且剩余有效期充足时才确认。
+     * 保护窗口向前覆盖 300 秒内刚过期或关闭的同额订单，向后覆盖 60 秒内因时钟偏差新建的同额订单。
+     *
+     * @param array{amount:int,paid_at:?string,trade_no:?string,remark:?string,pay_type:string,event_key:string} $record
+     * @return array<string,mixed>
+     */
+    private function fallback(PaymentOrderInterface $access, array $record, string $receivedAt): array
+    {
+        $center = new DateTimeImmutable($record['paid_at'] ?? $receivedAt);
+        $from = $center->modify('-' . self::FALLBACK_BLOCK_BEFORE_SECONDS . ' seconds')->format('Y-m-d H:i:s');
+        $until = $center->modify('+' . self::FALLBACK_BLOCK_AFTER_SECONDS . ' seconds')->format('Y-m-d H:i:s');
+        $rows = [];
+        foreach ($access->receiptCandidates($record['amount'], $from, $until) as $pay) {
+            $rows[] = $pay;
+            if (count($rows) > 1) {
+                break;
+            }
+        }
+        $count = count($rows);
+        if ($count !== 1) {
+            throw new BusinessException(
+                $this->reason($record, $count, '同额订单在保护窗口内'),
+                ApiResponseConstant::CONFLICT,
+            );
+        }
+        $pay = $rows[0];
+        $meta = $this->meta($pay);
+        if ($meta === null || $meta['pay_amount'] !== $record['amount'] || $meta['match_mode'] !== 'remark') {
+            throw new BusinessException(
+                $this->reason($record, $count, '候选订单不适用备注兜底'),
+                ApiResponseConstant::CONFLICT,
+            );
+        }
+        $deadline = (new DateTimeImmutable($receivedAt))
+            ->modify('+' . self::FALLBACK_MIN_REMAINING_SECONDS . ' seconds')
+            ->format('Y-m-d H:i:s');
+        if ((string) ($pay['expire_at'] ?? '') <= $deadline) {
+            throw new BusinessException(
+                $this->reason($record, $count, '候选订单剩余有效期不足'),
+                ApiResponseConstant::CONFLICT,
+            );
+        }
+        return $pay;
+    }
+
     /** 拒绝原因只含识别值，不含平台正文；金额按元展示便于对照收款通知。 */
-    private function reason(array $record, int $count): string
+    private function reason(array $record, int $count, ?string $note = null): string
     {
         $remark = $record['remark'] === null ? '无' : (string) $record['remark'];
-        return sprintf(
+        $text = sprintf(
             '收款消息未匹配到唯一支付单：金额=%s 元，备注=%s，候选=%d',
             number_format($record['amount'] / 100, 2, '.', ''),
             $remark,
             $count,
         );
+        return $note === null ? $text : $text . '；' . $note;
     }
 
     /**

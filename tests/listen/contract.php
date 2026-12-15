@@ -98,9 +98,16 @@ $access = static function (array $pending, string $now): PaymentOrderInterface {
         public function receiptCandidates(int $amount, string $paidAt, ?string $paidUntil = null): iterable
         {
             foreach ($this->pending as $row) {
-                if ($row['pay_amount'] === $amount) {
-                    yield $row;
+                if ($row['pay_amount'] !== $amount) {
+                    continue;
                 }
+                if (($row['request_at'] ?? '') > ($paidUntil ?? $paidAt)) {
+                    continue;
+                }
+                if (($row['expire_at'] ?? '') <= $paidAt) {
+                    continue;
+                }
+                yield $row;
             }
         }
         public function successfulForEvent(string $eventKey): ?array
@@ -398,6 +405,8 @@ $candidate = [
     'plugin_data' => ['match_mode' => 'remark', 'remark' => '3165'],
     'channel_order_no' => null,
     'paid_at' => null,
+    'request_at' => '2026-12-14 20:10:00',
+    'expire_at' => '2026-12-14 22:00:00',
 ];
 $located = $locator->locate($access([$candidate], '2026-12-14 21:25:00'), $record, '2026-12-14 21:26:43');
 $check('定位唯一候选', ($located['pay_no'] ?? null) === 'P2026121421253993445', var_export($located, true));
@@ -472,6 +481,44 @@ try {
 }
 $remaining = $locator->locate($access([$candidateB], '2026-12-14 21:25:00'), $noRemark, '2026-12-14 21:26:43', true);
 $check('同额剩余唯一无备注兜底', ($remaining['pay_no'] ?? null) === 'P2026121421253993448', var_export($remaining['pay_no'] ?? null, true));
+
+// 9.3 兜底收紧：保护窗口内刚过期的同额单、之后新建的同额单、剩余有效期不足都拒绝
+$expiredBlocker = $candidate;
+$expiredBlocker['pay_no'] = 'P2026121421253993449';
+$expiredBlocker['plugin_data']['remark'] = '5555';
+$expiredBlocker['request_at'] = '2026-12-14 20:05:00';
+$expiredBlocker['expire_at'] = '2026-12-14 20:13:00';
+try {
+    $locator->locate($access([$candidate, $expiredBlocker], '2026-12-14 21:26:43'), $noRemark, '2026-12-14 21:26:43', true);
+    $check('兜底保护窗口内过期同额拒绝', false);
+} catch (BusinessException $error) {
+    $check('兜底保护窗口内过期同额拒绝', str_contains($error->getMessage(), '同额订单在保护窗口内'), $error->getMessage());
+}
+$newBlocker = $candidate;
+$newBlocker['pay_no'] = 'P2026121421253993450';
+$newBlocker['plugin_data']['remark'] = '6666';
+$newBlocker['request_at'] = '2026-12-14 20:17:10';
+try {
+    $locator->locate($access([$candidate, $newBlocker], '2026-12-14 21:26:43'), $noRemark, '2026-12-14 21:26:43', true);
+    $check('兜底新建同额保护拒绝', false);
+} catch (BusinessException $error) {
+    $check('兜底新建同额保护拒绝', str_contains($error->getMessage(), '同额订单在保护窗口内'), $error->getMessage());
+}
+$nearExpiry = $candidate;
+$nearExpiry['expire_at'] = '2026-12-14 21:26:50';
+try {
+    $locator->locate($access([$nearExpiry], '2026-12-14 21:26:43'), $noRemark, '2026-12-14 21:26:43', true);
+    $check('兜底剩余有效期不足拒绝', false);
+} catch (BusinessException $error) {
+    $check('兜底剩余有效期不足拒绝', str_contains($error->getMessage(), '剩余有效期不足'), $error->getMessage());
+}
+$oldExpired = $candidate;
+$oldExpired['pay_no'] = 'P2026121421253993451';
+$oldExpired['plugin_data']['remark'] = '7777';
+$oldExpired['request_at'] = '2026-12-14 19:50:00';
+$oldExpired['expire_at'] = '2026-12-14 20:05:00';
+$hitOld = $locator->locate($access([$candidate, $oldExpired], '2026-12-14 21:26:43'), $noRemark, '2026-12-14 21:26:43', true);
+$check('兜底窗口外旧单不阻止', ($hitOld['pay_no'] ?? null) === 'P2026121421253993445', var_export($hitOld['pay_no'] ?? null, true));
 
 // 10. 退款通知经插件入口静默确认：返回空列表，由核心记为忽略而不是拒绝
 $secret = $config['sms_forwarder_secret'];
