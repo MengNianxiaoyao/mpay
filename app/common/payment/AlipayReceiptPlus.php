@@ -31,7 +31,7 @@ final class AlipayReceiptPlus extends BasePayment implements PaymentInterface
     protected array $paymentInfo = [
         'code' => 'alipay_receipt_plus',
         'name' => '支付宝监听增强',
-        'version' => '1.1.1',
+        'version' => '1.1.2',
         'pay_types' => ['alipay'],
         'description' =>
             '基于「支付宝手机收款监听」的识别增强版本：未识别的通知在回调日志中留下模板指纹' .

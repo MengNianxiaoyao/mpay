@@ -518,6 +518,10 @@ final class WechatReceiptPayment extends BasePayment implements PaymentInterface
         $copy('/msg/appmsg/mmreader/category/name', $reader);
         $copy('/msg/appmsg/mmreader/publisher/username', $publisher);
         $reader->appendChild($publisher);
+        // 保留到账/发布时间，便于用精简证据复现付款时间；<des> 等展示文案仍丢弃。
+        $item = $wrap('item');
+        $copy('/msg/appmsg/mmreader/item/pub_time', $item);
+        $reader->appendChild($item);
         $copy('/msg/appmsg/mmreader/template_detail/line_content', $detail);
         $reader->appendChild($detail);
         $appmsg->appendChild($reader);
@@ -721,6 +725,10 @@ final class WechatReceiptPayment extends BasePayment implements PaymentInterface
                 throw new ReceiptMessageException('unsupported_message');
             }
         }
+        // 除赞赏模板的“到账时间”外，其余模板取公众号消息 pub_time 作为到账时间；缺失时回退外层 createTime。
+        if (!($account === self::PAY_ACCOUNT && str_starts_with($title, '二维码赞赏到账'))) {
+            $timestamp = $this->publishedAt($xpath) ?? $timestamp;
+        }
         if (
             !preg_match($pattern, $title, $titleMoney) ||
             !preg_match(
@@ -759,6 +767,33 @@ final class WechatReceiptPayment extends BasePayment implements PaymentInterface
         $reference = 'WX' . substr(hash('sha256', $channelId . '|' . $key), 0, 40);
         $remark = $fields[$remarkField] ?? null;
         return $this->record($reference, $cents, $timestamp, $remark === '' ? null : $remark);
+    }
+
+    /** 公众号消息的到账/发布时间：item 与 template_header 的 pub_time（秒级），缺省返回 null。 */
+    private function publishedAt(DOMXPath $xpath): ?int
+    {
+        $now = $this->clock->now()->getTimestamp();
+        foreach (
+            ['/msg/appmsg/mmreader/item/pub_time', '/msg/appmsg/mmreader/template_header/pub_time']
+            as $path
+        ) {
+            $found = $xpath->query($path);
+            if ($found === false || $found->length === 0) {
+                continue;
+            }
+            if ($found->length !== 1) {
+                throw new ReceiptMessageException('invalid_message');
+            }
+            $raw = trim($found->item(0)->textContent);
+            if ($raw === '') {
+                continue;
+            }
+            if (!ctype_digit($raw) || (int) $raw < 1 || (int) $raw > $now + 300) {
+                throw new ReceiptMessageException('invalid_message');
+            }
+            return (int) $raw;
+        }
+        return null;
     }
 
     /** @return array<string,mixed> 手机/PC 消息编号只作事件键；未取得微信交易号时明确留空。 */

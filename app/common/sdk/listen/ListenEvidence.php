@@ -98,6 +98,10 @@ final class ListenEvidence
         $copy('/msg/appmsg/mmreader/category/name', $reader);
         $copy('/msg/appmsg/mmreader/publisher/username', $publisher);
         $reader->appendChild($publisher);
+        // 保留到账/发布时间，便于用精简证据复现付款时间；<des> 等展示文案仍丢弃。
+        $item = $wrap('item');
+        $copy('/msg/appmsg/mmreader/item/pub_time', $item);
+        $reader->appendChild($item);
         $copy('/msg/appmsg/mmreader/template_detail/line_content', $detail);
         $reader->appendChild($detail);
         $appmsg->appendChild($reader);
