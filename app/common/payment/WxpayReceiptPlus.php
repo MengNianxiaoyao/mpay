@@ -37,7 +37,7 @@ final class WxpayReceiptPlus extends BasePayment implements PaymentInterface
     protected array $paymentInfo = [
         'code' => 'wxpay_receipt_plus',
         'name' => '微信监听增强',
-        'version' => '1.2.2',
+        'version' => '1.2.3',
         'pay_types' => ['wxpay'],
         'description' =>
             '基于「微信手机/PC 收款监听」的识别增强版本：公众号模板改为规则表，金额写法与入账账户判定放宽，' .
@@ -67,9 +67,9 @@ final class WxpayReceiptPlus extends BasePayment implements PaymentInterface
             'validate' => ['boolean'],
             'visible_when' => ['field' => 'receipt_match_mode', 'value' => 'remark'],
             'help' =>
-                '开启后，付款通知未带四位备注时，仅当通知时间前后保护窗口内本通道只有一笔同额订单、' .
-                '且该订单剩余有效期超过 30 秒时按金额确认；保护窗口为前 300 秒内仍未成功的同额单、' .
-                '后 60 秒内新建的同额单。多笔同额或处于窗口边界一律拒绝。仅建议在付款人常忘记填备注时开启。',
+                '开启后，付款通知未带四位备注时，仅当到账时间前后 60 秒内本通道只有一笔同额订单、' .
+                '且该订单距到账时间仍超过 30 秒有效期时按金额确认；无到账时间的手机通知沿用接收前 300 秒、' .
+                '后 60 秒保护。多笔同额或处于窗口边界一律拒绝。仅建议在付款人常忘记填备注时开启。',
         ];
         return $schema;
     }

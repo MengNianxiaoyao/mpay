@@ -17,10 +17,13 @@ use RuntimeException;
  */
 final class ListenLocator
 {
-    /** 兜底时间保护：通知时间前 300 秒内仍未成功的同额订单、之后 60 秒内新建的同额订单都视为歧义。 */
-    private const FALLBACK_BLOCK_BEFORE_SECONDS = 300;
+    /** 有到账时间时只看其前后 60 秒：仅覆盖微信与本机时钟偏差，不再把更早的旧单算作歧义。 */
+    private const FALLBACK_SKEW_SECONDS = 60;
+    /** 无到账时间（手机通知）沿用接收时间保护：前 300 秒内仍未成功的同额订单留作歧义。 */
+    private const FALLBACK_LEGACY_BEFORE_SECONDS = 300;
+    /** 通知后 60 秒内新建的同额订单都视为歧义。 */
     private const FALLBACK_BLOCK_AFTER_SECONDS = 60;
-    /** 候选订单距到期须超过该秒数，临近到期的订单不兜底。 */
+    /** 候选订单距到账时间（无到账时间时距接收时间）须超过该秒数，临近到期不兜底。 */
     private const FALLBACK_MIN_REMAINING_SECONDS = 30;
 
     /**
@@ -100,17 +103,24 @@ final class ListenLocator
     }
 
     /**
-     * 无备注金额兜底：在保护窗口内同额订单只有一笔、该笔仍是备注模式且剩余有效期充足时才确认。
-     * 保护窗口向前覆盖 300 秒内刚过期或关闭的同额订单，向后覆盖 60 秒内因时钟偏差新建的同额订单。
+     * 无备注金额兜底：保护窗口内同额订单只有一笔、该笔仍是备注模式且到账时仍有充足有效期时才确认。
+     * 有真实到账时间时只卡到账时刻前后 60 秒（时钟偏差），并核对到账时刻剩余有效期；
+     * 无到账时间的手机通知沿用接收时间前 300 秒、后 60 秒的保护窗口。
      *
      * @param array{amount:int,paid_at:?string,trade_no:?string,remark:?string,pay_type:string,event_key:string} $record
      * @return array<string,mixed>
      */
     private function fallback(PaymentOrderInterface $access, array $record, string $receivedAt): array
     {
+        $hasPaidAt = ($record['paid_at'] ?? null) !== null;
         $center = new DateTimeImmutable($record['paid_at'] ?? $receivedAt);
-        $from = $center->modify('-' . self::FALLBACK_BLOCK_BEFORE_SECONDS . ' seconds')->format('Y-m-d H:i:s');
-        $until = $center->modify('+' . self::FALLBACK_BLOCK_AFTER_SECONDS . ' seconds')->format('Y-m-d H:i:s');
+        $before = $hasPaidAt
+            ? self::FALLBACK_SKEW_SECONDS
+            : self::FALLBACK_LEGACY_BEFORE_SECONDS;
+        $from = $center->modify('-' . $before . ' seconds')->format('Y-m-d H:i:s');
+        $until = $center
+            ->modify('+' . self::FALLBACK_BLOCK_AFTER_SECONDS . ' seconds')
+            ->format('Y-m-d H:i:s');
         $rows = [];
         foreach ($access->receiptCandidates($record['amount'], $from, $until) as $pay) {
             $rows[] = $pay;
@@ -133,7 +143,7 @@ final class ListenLocator
                 ApiResponseConstant::CONFLICT,
             );
         }
-        $deadline = (new DateTimeImmutable($receivedAt))
+        $deadline = $center
             ->modify('+' . self::FALLBACK_MIN_REMAINING_SECONDS . ' seconds')
             ->format('Y-m-d H:i:s');
         if ((string) ($pay['expire_at'] ?? '') <= $deadline) {
