@@ -15,6 +15,7 @@ use app\common\interface\PaymentOrderInterface;
 use app\common\sdk\listen\ListenContract;
 use app\common\sdk\listen\ListenEvidence;
 use app\common\sdk\listen\ListenFingerprint;
+use app\common\sdk\listen\ListenIgnored;
 use app\common\sdk\listen\ListenLocator;
 use app\common\sdk\listen\WechatListenReader;
 use app\common\util\Clock;
@@ -36,7 +37,7 @@ final class WxpayReceiptPlus extends BasePayment implements PaymentInterface
     protected array $paymentInfo = [
         'code' => 'wxpay_receipt_plus',
         'name' => '微信监听增强',
-        'version' => '1.1.0',
+        'version' => '1.1.2',
         'pay_types' => ['wxpay'],
         'description' =>
             '基于「微信手机/PC 收款监听」的识别增强版本：公众号模板改为规则表，金额写法与入账账户判定放宽，' .
@@ -148,6 +149,9 @@ final class WxpayReceiptPlus extends BasePayment implements PaymentInterface
                     $this->clock->now()->getTimestamp(),
                 )
                 : $this->reader->phone($content, $message['from'], $message['timestamp'], $channelId);
+        } catch (ListenIgnored) {
+            // 已认证的退款、支出类通知：确认收到即可，不定位订单，也不留拒绝指纹。
+            return [];
         } catch (ReceiptMessageException $error) {
             throw $this->reject($payload, $error);
         }

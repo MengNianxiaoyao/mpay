@@ -18,6 +18,7 @@ use app\common\payment\WxpayReceiptPlus;
 use app\common\sdk\listen\AlipayListenReader;
 use app\common\sdk\listen\ListenContract;
 use app\common\sdk\listen\ListenFingerprint;
+use app\common\sdk\listen\ListenIgnored;
 use app\common\sdk\listen\ListenLocator;
 use app\common\sdk\listen\WechatListenReader;
 use app\exception\BusinessException;
@@ -128,6 +129,23 @@ $record = $reader->pc(
 $check('店员消息金额', $record['amount'] === 400, (string) $record['amount']);
 $check('店员消息备注', $record['remark'] === '3165', var_export($record['remark'], true));
 $check('店员消息事件键', preg_match('/^WX[0-9a-f]{40}$/D', $record['event_key']) === 1, $record['event_key']);
+// 1.1 已确认真实店员消息只入经营账户；入零钱的说明不作为店员到账
+try {
+    $reader->pc(
+        $receipt,
+        $envelope($receipt, '[店员消息]收款到账4.00元', [
+            ['收款金额', '￥4.00'],
+            ['收款店铺', '示例店铺'],
+            ['备注', '3165'],
+            ['说明', '已存入店长示例(**闽)的零钱'],
+        ], $now),
+        'chan-test',
+        $now,
+    );
+    $check('店员消息零钱拒绝', false);
+} catch (ReceiptMessageException $error) {
+    $check('店员消息零钱拒绝', $error->reasonCode === 'unsupported_message', $error->reasonCode);
+}
 
 // 2. 个人收款码：标题无「¥」前缀（原插件只接受 ¥ 前缀）
 $record = $reader->pc(
@@ -146,6 +164,35 @@ $check(
     (string) $record['amount'] . '/' . var_export($record['remark'], true),
 );
 
+// 2.1 经营码「微信支付收款」只入经营账户，零钱说明拒绝
+$businessRows = [['收款金额', '￥4.00'], ['备注', '已存入经营账户，收款成功'], ['付款方备注', '3165']];
+$record = $reader->pc(
+    $receipt,
+    $envelope($receipt, '微信支付收款4.00元', $businessRows, $now),
+    'chan-test',
+    $now,
+);
+$check(
+    '经营码收款经营账户',
+    $record['amount'] === 400 && $record['remark'] === '3165',
+    (string) $record['amount'] . '/' . var_export($record['remark'], true),
+);
+try {
+    $reader->pc(
+        $receipt,
+        $envelope($receipt, '微信支付收款4.00元', [
+            ['收款金额', '￥4.00'],
+            ['备注', '已存入零钱，收款成功'],
+            ['付款方备注', '3165'],
+        ], $now),
+        'chan-test',
+        $now,
+    );
+    $check('经营码收款零钱拒绝', false);
+} catch (ReceiptMessageException $error) {
+    $check('经营码收款零钱拒绝', $error->reasonCode === 'unsupported_message', $error->reasonCode);
+}
+
 // 3. 手机通知：正向与退款拒绝
 $phone = $reader->phone(
     ['title' => '微信收款助手', 'msg' => '微信收款助手：收款到账4.00元。'],
@@ -161,9 +208,33 @@ try {
         1797250600000,
         'chan-test',
     );
-    $check('手机退款拒绝', false);
+    $check('手机退款通知忽略', false);
+} catch (ListenIgnored) {
+    $check('手机退款通知忽略', true);
 } catch (ReceiptMessageException $error) {
-    $check('手机退款拒绝', $error->reasonCode === 'unsupported_message', $error->reasonCode);
+    $check('手机退款通知忽略', false, $error->reasonCode);
+}
+
+// 3.1 PC 店员退款通知（经营账户退款发起/成功）：标题即可判定非收款
+foreach (['[店员消息]经营账户退款发起通知', '[店员消息]经营账户退款成功通知'] as $refundTitle) {
+    try {
+        $reader->pc(
+            $receipt,
+            $envelope($receipt, $refundTitle, [
+                ['退款金额', '￥4.00'],
+                ['顾客名称', '测试顾客'],
+                ['成功时间', '2026-12-15 16:28:00'],
+                ['说明', '已原路退回'],
+            ], $now),
+            'chan-test',
+            $now,
+        );
+        $check('PC 退款通知忽略 ' . $refundTitle, false);
+    } catch (ListenIgnored) {
+        $check('PC 退款通知忽略 ' . $refundTitle, true);
+    } catch (ReceiptMessageException $error) {
+        $check('PC 退款通知忽略 ' . $refundTitle, false, $error->reasonCode);
+    }
 }
 
 // 4. 支付宝通知
@@ -178,6 +249,19 @@ $check(
     $alipay['amount'] === 400 && $alipay['remark'] === '3165',
     (string) $alipay['amount'] . '/' . var_export($alipay['remark'], true),
 );
+try {
+    $app->make(AlipayListenReader::class)->phone(
+        ['title' => '退款成功通知', 'msg' => '您有一笔4.00元的退款已退回原支付账户'],
+        'com.eg.android.AlipayGphone',
+        1797250600000,
+        'chan-test',
+    );
+    $check('支付宝退款通知忽略', false);
+} catch (ListenIgnored) {
+    $check('支付宝退款通知忽略', true);
+} catch (ReceiptMessageException $error) {
+    $check('支付宝退款通知忽略', false, $error->reasonCode);
+}
 
 // 5. 指纹只留骨架
 $fingerprint = ListenFingerprint::describe('com.tencent.mm', '[店员消息]收款到账4.00元', ['收款金额'], '收款到账4.00元');
@@ -329,6 +413,27 @@ try {
 } catch (BusinessException $error) {
     $check('备注不符拒绝', str_contains($error->getMessage(), '备注=3165'), $error->getMessage());
 }
+
+// 10. 退款通知经插件入口静默确认：返回空列表，由核心记为忽略而不是拒绝
+$secret = $config['sms_forwarder_secret'];
+$timestamp = (string) (int) floor(microtime(true) * 1000);
+$sign = base64_encode(hash_hmac('sha256', $timestamp . "\n" . $secret, $secret, true));
+$refundRequest = new think\Request();
+$refundRequest->withPost([
+    'from' => 'com.tencent.mm',
+    'content' => json_encode(
+        ['title' => '微信支付', 'msg' => '微信支付：退款到账4.00元'],
+        JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR,
+    ),
+    'timestamp' => $timestamp,
+    'sign' => $sign,
+]);
+$refundResult = $wx->notify(
+    $refundRequest,
+    ['channel_id' => '4', 'received_at' => date('Y-m-d H:i:s')],
+    $access([], '2026-12-14 21:25:00'),
+);
+$check('退款通知插件返回空列表', $refundResult === [], var_export($refundResult, true));
 
 echo $failed === 0 ? "ALL PASS\n" : 'FAILED ' . $failed . "\n";
 exit($failed === 0 ? 0 : 1);
