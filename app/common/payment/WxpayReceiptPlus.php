@@ -32,7 +32,7 @@ final class WxpayReceiptPlus extends BasePayment implements PaymentInterface
     protected array $paymentInfo = [
         'code' => 'wxpay_receipt_plus',
         'name' => '微信监听增强',
-        'version' => '1.1.6',
+        'version' => '1.1.7',
         'pay_types' => ['wxpay'],
         'description' =>
             '基于「微信手机/PC 收款监听」的识别增强版本：公众号模板改为规则表，金额写法与入账账户判定放宽，' .

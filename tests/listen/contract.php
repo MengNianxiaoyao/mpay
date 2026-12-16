@@ -331,11 +331,34 @@ $refundResult = $wx->notify(
 );
 $check('退款通知插件返回空列表', $refundResult === [], var_export($refundResult, true));
 
-// 9. 定位结果转换接受 PayOrder 模型（防止回调成功路径类型不匹配）
+// 9. 定位结果按 1.4.0 的数组快照对齐：快照投影与结果转换不再依赖 PayOrder 类型传递
 $locator = (new ReflectionClass(ListenLocator::class))->newInstanceWithoutConstructor();
-$payModel = new PayOrder(['pay_no' => 'P2026121619584500001', 'pay_amount' => 400, 'ext_json' => []]);
+$payModel = new PayOrder([
+    'pay_no' => 'P2026121619584500001',
+    'pay_amount' => 400,
+    'request_at' => '2026-12-16 19:50:00',
+    'expire_at' => '2026-12-16 20:00:00',
+    'channel_order_no' => null,
+    'ext_json' => ['personal_receipt' => [
+        'original_amount' => 400,
+        'receipt_amount' => 400,
+        'match_mode' => 'remark',
+        'remark' => '1234',
+    ]],
+]);
+$snapshotMethod = new ReflectionMethod(ListenLocator::class, 'snapshot');
+$snapshotMethod->setAccessible(true);
+$paySnapshot = $snapshotMethod->invoke($locator, $payModel);
+$check(
+    '订单快照投影字段',
+    ($paySnapshot['pay_no'] ?? null) === 'P2026121619584500001' &&
+        ($paySnapshot['order_amount'] ?? null) === 400 &&
+        ($paySnapshot['request_at'] ?? null) === '2026-12-16 19:50:00' &&
+        ($paySnapshot['ext_json']['personal_receipt']['remark'] ?? null) === '1234',
+    var_export($paySnapshot, true),
+);
 $successResult = $locator->result(
-    $payModel,
+    $paySnapshot,
     [
         'amount' => 400,
         'paid_at' => '2026-12-16 19:58:30',
@@ -348,7 +371,7 @@ $successResult = $locator->result(
     '2026-12-16 19:58:45',
 );
 $check(
-    '定位结果接受 PayOrder 模型',
+    '定位结果接受快照数组',
     ($successResult['pay_no'] ?? null) === 'P2026121619584500001' &&
         ($successResult['paid_amount'] ?? null) === 400 &&
         ($successResult['paid_at'] ?? null) === '2026-12-16 19:58:30',
