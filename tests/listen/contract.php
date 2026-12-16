@@ -16,7 +16,9 @@ use app\common\sdk\listen\AlipayListenReader;
 use app\common\sdk\listen\ListenContract;
 use app\common\sdk\listen\ListenFingerprint;
 use app\common\sdk\listen\ListenIgnored;
+use app\common\sdk\listen\ListenLocator;
 use app\common\sdk\listen\WechatListenReader;
+use app\model\payment\PayOrder;
 use app\exception\BusinessException;
 use app\exception\ReceiptMessageException;
 use app\service\payment\plugin\PaymentPluginFactoryService;
@@ -328,6 +330,30 @@ $refundResult = $wx->notify(
     ['channel_id' => '4', 'received_at' => date('Y-m-d H:i:s')],
 );
 $check('退款通知插件返回空列表', $refundResult === [], var_export($refundResult, true));
+
+// 9. 定位结果转换接受 PayOrder 模型（防止回调成功路径类型不匹配）
+$locator = (new ReflectionClass(ListenLocator::class))->newInstanceWithoutConstructor();
+$payModel = new PayOrder(['pay_no' => 'P2026121619584500001', 'pay_amount' => 400, 'ext_json' => []]);
+$successResult = $locator->result(
+    $payModel,
+    [
+        'amount' => 400,
+        'paid_at' => '2026-12-16 19:58:30',
+        'trade_no' => null,
+        'remark' => null,
+        'pay_type' => 'wxpay',
+        'event_key' => 'WXtest',
+    ],
+    ['from' => 'test'],
+    '2026-12-16 19:58:45',
+);
+$check(
+    '定位结果接受 PayOrder 模型',
+    ($successResult['pay_no'] ?? null) === 'P2026121619584500001' &&
+        ($successResult['paid_amount'] ?? null) === 400 &&
+        ($successResult['paid_at'] ?? null) === '2026-12-16 19:58:30',
+    var_export($successResult, true),
+);
 
 echo $failed === 0 ? "ALL PASS\n" : 'FAILED ' . $failed . "\n";
 exit($failed === 0 ? 0 : 1);

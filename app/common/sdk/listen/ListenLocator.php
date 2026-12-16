@@ -91,11 +91,12 @@ final class ListenLocator
     }
 
     /**
+     * @param PayOrder $pay 本次派发的只读订单
      * @param array{amount:int,paid_at:?string,trade_no:?string,remark:?string,pay_type:string,event_key:string} $record
      * @param array<string,mixed>|string $raw 已在入库前精简的来源证据
      * @return array<string,mixed>
      */
-    public function result(array $pay, array $record, array|string $raw, string $receivedAt): array
+    public function result(PayOrder $pay, array $record, array|string $raw, string $receivedAt): array
     {
         return [
             'status' => 'success',
