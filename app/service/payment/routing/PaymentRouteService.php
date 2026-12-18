@@ -149,7 +149,8 @@ final class PaymentRouteService
                 'channel' => $channel,
                 'pay_type_id' => $type['id'],
                 'config_version' => (int) $configuration['config_version'],
-                'plugin_version' => $definition->version,
+                // 使用通道快照冻结的插件版本，与支付单回执和 forOrder 核验保持一致；插件升级不改变历史快照。
+                'plugin_version' => $snapshot['plugin_version'],
             ];
         }
         // 新尝试等待全部候选锁后再读时间；预览复用同一额度规则但不预留额度。
