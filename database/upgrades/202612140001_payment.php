@@ -76,6 +76,8 @@ function convertPayment(array $row, bool $split): array
         $requires = $row['request_at'] === null ? null : match ($row['plugin_code']) {
             'epay_v1' => 0,
             'alipay_receipt', 'wxpay_receipt', 'alipay_bill_receipt', 'shouqianba_receipt',
+            // fork 的监听增强插件复用对应收款插件的准备/确认合同，确认要求与内嵌插件一致。
+            'wxpay_receipt_plus', 'alipay_receipt_plus',
             'bank_of_china_receipt', 'china_construction_bank_receipt', 'icbc_receipt',
             'shouqianbamall', 'fubei_cashier_receipt', 'lakala_jfy_receipt',
             'tianque_pretran_receipt', 'xingyifu_yhk_receipt', 'yeepay_boss_cashier_receipt' => 1,
